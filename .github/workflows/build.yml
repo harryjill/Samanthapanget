@@ -1,0 +1,104 @@
+name: Build SessionHub debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  BLACKBOX_REPO: https://github.com/ALEX5402/NewBlackbox.git
+  BLACKBOX_REF: "89b59836c66f173756a4ae258cf379a957649820"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Fetch engine
+        run: |
+          git clone "$BLACKBOX_REPO" blackbox
+          if [ -n "$BLACKBOX_REF" ]; then git -C blackbox checkout "$BLACKBOX_REF"; fi
+          echo "Engine commit: $(git -C blackbox rev-parse HEAD)" | tee engine-commit.txt
+          grep -rl "class BlackBoxCore" blackbox/Bcore/src || true
+          grep -rl "class ClientConfiguration" blackbox/Bcore/src || true
+
+      - name: Lower engine Java level to 17
+        run: |
+          echo "--- before ---"
+          grep -rnE "VERSION_2[0-9]|jvmTarget|jvmToolchain|JavaLanguageVersion|toVersion\(2" blackbox --include=build.gradle --include=build.gradle.kts --exclude-dir=build || true
+          find blackbox \( -name build.gradle -o -name build.gradle.kts \) -not -path "*/build/*" -print0 | xargs -0 sed -i -E \
+            -e 's/VERSION_2[0-9]/VERSION_17/g' \
+            -e 's/toVersion\(2[0-9]\)/toVersion(17)/g' \
+            -e 's/jvmToolchain\(2[0-9]\)/jvmToolchain(17)/g' \
+            -e 's/JavaLanguageVersion\.of\(2[0-9]\)/JavaLanguageVersion.of(17)/g' \
+            -e "s/jvmTarget *= *[\"']?2[0-9][\"']?/jvmTarget = \"17\"/g"
+          echo "--- after ---"
+          grep -rnE "VERSION_1[0-9]|jvmTarget|jvmToolchain|JavaLanguageVersion|toVersion\(1" blackbox --include=build.gradle --include=build.gradle.kts --exclude-dir=build || true
+
+      - name: Patch engine to launch a clone on a chosen display
+        run: |
+          F=blackbox/Bcore/src/main/java/top/niunaijun/blackbox/core/system/am/ActivityStack.java
+          grep -c 'BlackBoxCore.getContext().startActivity(shadow);' "$F"
+          sed -i 's#BlackBoxCore.getContext().startActivity(shadow);#BlackBoxCore.getContext().startActivity(shadow, intent.getIntExtra("sessionhub.display_id", -1) >= 0 ? android.app.ActivityOptions.makeBasic().setLaunchDisplayId(intent.getIntExtra("sessionhub.display_id", -1)).toBundle() : null);#' "$F"
+          grep -q 'sessionhub.display_id' "$F"
+          grep -n 'sessionhub.display_id' "$F"
+
+      - name: Add SessionHub module
+        run: |
+          cp -r sessionhub blackbox/sessionhub
+          printf "\ninclude ':sessionhub'\n" >> blackbox/settings.gradle
+
+      - name: Diag - plugin repo reachable?
+        run: |
+          echo "--- plugin URL test ---"
+          curl -sS -o /dev/null -w "plugins.gradle.org: %{http_code}\n" "https://plugins.gradle.org/m2/org/jetbrains/kotlin/kotlin-gradle-plugin/1.9.23/kotlin-gradle-plugin-1.9.23.pom" || true
+          curl -sS -o /dev/null -w "maven central: %{http_code}\n" "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin/1.9.23/kotlin-gradle-plugin-1.9.23.pom" || true
+          echo "--- engine settings.gradle ---"
+          cat blackbox/settings.gradle
+          echo "--- engine root build.gradle (top) ---"
+          head -20 blackbox/build.gradle
+
+      - name: Install SDK parts
+        run: |
+          SDKM="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-35" "ndk;29.0.13846066"
+
+      - name: Build debug APK (2 attempts)
+        working-directory: blackbox
+        run: |
+          chmod +x gradlew
+          set -o pipefail
+          for i in 1 2; do
+            echo "=== attempt $i ===" | tee -a ../build.log
+            if ./gradlew :sessionhub:assembleDebug --no-daemon --stacktrace 2>&1 | tee -a ../build.log; then
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1
+
+      - name: Show the real error
+        if: failure()
+        run: |
+          { grep -E "^e: |error:" build.log | head -15; grep -A12 "What went wrong" build.log | head -30; grep -B2 -A6 "Caused by" build.log | head -60; } > why.txt || true
+          cat why.txt
+          cat why.txt >> "$GITHUB_STEP_SUMMARY"
+          MSG=$(sed 's/%/%25/g' why.txt | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Gradle failure::$MSG"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: SessionHub-debug-apk
+          path: |
+            blackbox/sessionhub/build/outputs/apk/debug/*.apk
+            engine-commit.txt
+            build.log
