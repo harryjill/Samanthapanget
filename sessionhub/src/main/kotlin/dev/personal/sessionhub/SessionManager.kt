@@ -195,7 +195,7 @@ class SessionManager(private val app: Context) {
     }
 
     /** Shows this session's own home screen on its virtual display. */
-    fun launchHome(s: Session) {
+        fun launchHome(s: Session) {
         try {
             if (s.displayId < 0) return
             val i = Intent(app, HomeActivity::class.java)
@@ -206,8 +206,10 @@ class SessionManager(private val app: Context) {
             o.setLaunchDisplayId(s.displayId)
             app.startActivity(i, o.toBundle())
         } catch (t: Throwable) {
+            Log.e("SessionHub", "home launch stack", t)
             fail(s, "home screen launch failed: $t")
         }
+    }
     }
 
     private fun autoOpen(s: Session) {
