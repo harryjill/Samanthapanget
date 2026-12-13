@@ -8,11 +8,18 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 
-/** Keeps SessionHub alive in the background while the controls are connected. */
+/** Keeps SessionHub alive in the background while the controls are connected, and checks the connection every few seconds. */
 class KeepAliveService : Service() {
+    @Volatile private var running = false
+    private var worker: Thread? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -36,7 +43,73 @@ class KeepAliveService : Service() {
         } catch (t: Throwable) {
             Log.w("SessionHub", "keep-alive failed: $t")
         }
+        acquireLocks()
+        startHeartbeat()
         return START_STICKY
+    }
+
+    private fun acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sessionhub:keepalive").also {
+                    it.setReferenceCounted(false)
+                    it.acquire()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "wake lock failed: $t")
+        }
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "sessionhub:wifi").also {
+                    it.setReferenceCounted(false)
+                    it.acquire()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "wifi lock failed: $t")
+        }
+    }
+
+    private fun startHeartbeat() {
+        if (running) return
+        running = true
+        worker = Thread {
+            while (running) {
+                try {
+                    AdbHub.heartbeat(applicationContext)
+                } catch (t: Throwable) {
+                    Log.w("SessionHub", "heartbeat error: $t")
+                }
+                try {
+                    Thread.sleep(8000)
+                } catch (t: InterruptedException) {
+                    break
+                }
+            }
+        }.also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    override fun onDestroy() {
+        running = false
+        worker?.interrupt()
+        worker = null
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (t: Throwable) {
+        }
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (t: Throwable) {
+        }
+        wakeLock = null
+        wifiLock = null
+        super.onDestroy()
     }
 
     companion object {
