@@ -126,10 +126,12 @@ object AdbHub {
     @Volatile private var pairPort: Int = -1
     private var stopPairDiscovery: (() -> Unit)? = null
     private var instance: SessionAdb? = null
+    @Volatile private var appCtx: Context? = null
     private val io = Executors.newSingleThreadExecutor()
 
     @Synchronized
     private fun manager(app: Context): SessionAdb {
+        appCtx = app
         var m = instance
         if (m == null) {
             m = SessionAdb(app)
@@ -191,6 +193,26 @@ object AdbHub {
 
     // ---------- connect ----------
 
+    /** Call when the app comes back to the screen: drops a dead connection and reconnects by itself if this phone was connected before. */
+    fun refresh(ctx: Context) {
+        val app = ctx.applicationContext
+        val m = instance
+        if (state == AdbState.CONNECTED) {
+            val alive = try {
+                m != null && m.isConnected()
+            } catch (t: Throwable) {
+                false
+            }
+            if (alive) return
+            state = AdbState.DISCONNECTED
+            message = "Connection lost - reconnecting..."
+        }
+        if (state == AdbState.DISCONNECTED) {
+            val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+            if (prefs.getInt("last_port", -1) > 0) connect(app)
+        }
+    }
+
     fun connect(ctx: Context, port: Int = -1) {
         val app = ctx.applicationContext
         Thread { connectNow(app, port) }.start()
@@ -212,6 +234,7 @@ object AdbHub {
                     prefs.edit().putInt("last_port", port).apply()
                     state = AdbState.CONNECTED
                     message = "Wireless debugging connected (port $port)"
+                    KeepAliveService.start(app)
                     return true
                 }
                 lastErr = "the shell did not answer"
@@ -290,6 +313,7 @@ object AdbHub {
         }
         state = AdbState.DISCONNECTED
         message = "Disconnected"
+        appCtx?.let { KeepAliveService.stop(it) }
     }
 
     // ---------- input ----------
@@ -310,7 +334,22 @@ object AdbHub {
         } catch (t: Throwable) {
             state = AdbState.DISCONNECTED
             message = "Connection lost: ${t.message}"
-            null
+            val app = appCtx
+            if (app == null) {
+                null
+            } else {
+                connectNow(app)
+                val m2 = instance
+                if (state == AdbState.CONNECTED && m2 != null) {
+                    try {
+                        runShell(m2, cmd)
+                    } catch (t2: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+            }
         }
     }
 
