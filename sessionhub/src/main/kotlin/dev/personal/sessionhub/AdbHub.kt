@@ -10,6 +10,7 @@ import android.content.Intent
 import android.graphics.drawable.Icon
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Base64
 import android.util.Log
@@ -186,36 +187,49 @@ object AdbHub {
 
     // ---------- connect ----------
 
-    fun connect(ctx: Context) {
+    fun connect(ctx: Context, port: Int = -1) {
         val app = ctx.applicationContext
-        Thread { connectNow(app) }.start()
+        Thread { connectNow(app, port) }.start()
     }
 
-    private fun connectNow(app: Context) {
+    private fun connectNow(app: Context, manualPort: Int = -1) {
         state = AdbState.CONNECTING
         message = "Connecting controls..."
-        val port = discoverOnce(app, "_adb-tls-connect._tcp", 8000)
-        if (port < 0) {
+        val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+        val ports = ArrayList<Int>()
+        if (manualPort > 0) {
+            ports.add(manualPort)
+        } else {
+            val found = discoverOnce(app, "_adb-tls-connect._tcp", 12000)
+            if (found > 0) ports.add(found)
+            val saved = prefs.getInt("last_port", -1)
+            if (saved > 0 && !ports.contains(saved)) ports.add(saved)
+        }
+        if (ports.isEmpty()) {
             state = AdbState.DISCONNECTED
-            message = "Wireless debugging not found. Turn it on (needs Wi-Fi) and pair first."
+            message = "Wireless debugging not found. Keep Wireless debugging ON (Wi-Fi), then tap 'Connect with port' and type the port shown there (IP address & Port)."
             return
         }
-        try {
-            val m = manager(app)
-            m.connect("127.0.0.1", port)
-            val out = runShell(m, "echo sessionhub-ok")
-            if (out.contains("sessionhub-ok")) {
-                state = AdbState.CONNECTED
-                message = "Wireless debugging connected"
-            } else {
-                state = AdbState.DISCONNECTED
-                message = "Connected, but the shell did not answer."
+        var lastErr = ""
+        for (port in ports) {
+            try {
+                val m = manager(app)
+                m.connect("127.0.0.1", port)
+                val out = runShell(m, "echo sessionhub-ok")
+                if (out.contains("sessionhub-ok")) {
+                    prefs.edit().putInt("last_port", port).apply()
+                    state = AdbState.CONNECTED
+                    message = "Wireless debugging connected"
+                    return
+                }
+                lastErr = "the shell did not answer"
+            } catch (t: Throwable) {
+                lastErr = "${t.message}"
+                Log.w("SessionHub", "connect to $port failed: $t")
             }
-        } catch (t: Throwable) {
-            state = AdbState.DISCONNECTED
-            message = "Connect failed: ${t.message}"
-            Log.w("SessionHub", "connect failed: $t")
         }
+        state = AdbState.DISCONNECTED
+        message = "Connect failed: $lastErr. If the port changed, tap 'Connect with port'."
     }
 
     fun disconnect() {
@@ -279,6 +293,15 @@ object AdbHub {
     private fun discoverOnce(app: Context, type: String, timeoutMs: Long): Int {
         val latch = CountDownLatch(1)
         val found = AtomicInteger(-1)
+        var ml: WifiManager.MulticastLock? = null
+        try {
+            val wm = app.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            ml = wm?.createMulticastLock("sessionhub-mdns")
+            ml?.setReferenceCounted(false)
+            ml?.acquire()
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "multicast lock failed: $t")
+        }
         val stop = discover(app, type) { p ->
             if (found.get() < 0) {
                 found.set(p)
@@ -287,6 +310,10 @@ object AdbHub {
         }
         latch.await(timeoutMs, TimeUnit.MILLISECONDS)
         stop()
+        try {
+            ml?.release()
+        } catch (t: Throwable) {
+        }
         return found.get()
     }
 
