@@ -264,6 +264,25 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun connectPortDialog() {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_NUMBER
+        input.hint = "Port (5 digits, from Wireless debugging)"
+        AlertDialog.Builder(this, DARK)
+            .setTitle("Connect with port")
+            .setView(input)
+            .setPositiveButton("Connect") { _, _ ->
+                val port = input.text.toString().trim().toIntOrNull()
+                if (port == null || port < 1024 || port > 65535) {
+                    toast("Type the port number, e.g. 38457")
+                } else {
+                    AdbHub.connect(applicationContext, port)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun dashboardView(): View {
         val col = pageColumn()
         col.addView(Ui.text(this, "SessionHub", 24f, Ui.TEXT, true))
@@ -281,7 +300,7 @@ class MainActivity : Activity() {
                     "2) Tap Start pairing.\n" +
                     "3) In Wireless debugging tap 'Pair device with pairing code'.\n" +
                     "4) Type the 6-digit code in the notification (or tap Enter code).\n" +
-                    "5) Tap Connect if it does not connect by itself.",
+                    "5) Tap Connect. If it says not found, tap Connect with port and type the port from Wireless debugging (IP address & Port).",
                 12f, Ui.MUTED
             )
         )
@@ -297,24 +316,10 @@ class MainActivity : Activity() {
             Ui.button(this, "Connect") { AdbHub.connect(this) },
             Ui.button(this, "Disconnect") { AdbHub.disconnect() }
         ))
+        c1.addView(buttonRow(
+            Ui.button(this, "Connect with port") { connectPortDialog() }
+        ))
         col.addView(c1, cardParams())
-
-        val c2 = Ui.card(this)
-        c2.addView(Ui.text(this, "Optional auto-open", 16f, Ui.TEXT, true))
-        c2.addView(Ui.text(this, "Normally you install apps inside each device (3-dot menu > Apps / home screen). Or pick an app of this phone to copy in and open automatically.", 12f, Ui.MUTED))
-        val targetBtn = Ui.button(this, targetLabel(), false) { }
-        targetBtn.setOnClickListener {
-            pickHostApp("App to open automatically") { pkg ->
-                mgr.target = pkg
-                targetBtn.text = targetLabel()
-            }
-        }
-        c2.addView(targetBtn, LinearLayout.LayoutParams(MATCH, WRAP))
-        c2.addView(Ui.button(this, "No auto-open") {
-            mgr.target = null
-            targetBtn.text = targetLabel()
-        }, LinearLayout.LayoutParams(MATCH, WRAP))
-        col.addView(c2, cardParams())
 
         val c3 = Ui.card(this)
         c3.addView(Ui.text(this, "Number of sessions (1-8)", 16f, Ui.TEXT, true))
