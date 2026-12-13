@@ -236,6 +236,19 @@ object AdbHub {
 
     fun key(display: Int, code: Int) = input("input -d $display keyevent $code")
 
+    /** Blocking. Call from a background thread. Returns the shell output, or null if not connected. */
+    fun execBlocking(cmd: String): String? {
+        if (state != AdbState.CONNECTED) return null
+        val m = instance ?: return null
+        return try {
+            runShell(m, cmd)
+        } catch (t: Throwable) {
+            state = AdbState.DISCONNECTED
+            message = "Connection lost: ${t.message}"
+            null
+        }
+    }
+
     private fun input(cmd: String) {
         if (state != AdbState.CONNECTED) return
         val m = instance ?: return
