@@ -195,21 +195,32 @@ class SessionManager(private val app: Context) {
         main.postDelayed({ start(s) }, 1200)
     }
 
-    /** Shows this session's own home screen on its virtual display. */
+    /**
+     * Shows this session's own home screen on its virtual display.
+     * Android 13 does not let a normal app start its first activity on its own (untrusted)
+     * virtual display, but the adb shell may, so this goes through Wireless debugging.
+     * Once this activity is on the display, the engine can open clone apps there too.
+     */
     fun launchHome(s: Session) {
-        try {
-            if (s.displayId < 0) return
-            val i = Intent(app, HomeActivity::class.java)
-            i.putExtra("index", s.index)
-            i.data = Uri.parse("sessionhub://home/${s.index}")
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-            val o = ActivityOptions.makeBasic()
-            o.setLaunchDisplayId(s.displayId)
-            app.startActivity(i, o.toBundle())
-        } catch (t: Throwable) {
-            Log.e("SessionHub", "home launch stack", t)
-            fail(s, "home screen launch failed: ${why(t)}")
+        if (s.displayId < 0) return
+        if (AdbHub.state != AdbState.CONNECTED) {
+            fail(s, "Connect controls first (Dashboard > Start pairing), then Start again.")
+            return
         }
+        val id = s.displayId
+        val idx = s.index
+        val cmd = "am start --display $id --activity-multiple-task " +
+            "-n ${app.packageName}/dev.personal.sessionhub.HomeActivity " +
+            "-d sessionhub://home/$idx --ei index $idx"
+        Thread {
+            val out = AdbHub.execBlocking(cmd)
+            Log.i("SessionHub", "home launch via adb: $out")
+            if (out == null) {
+                fail(s, "home launch failed: controls disconnected")
+            } else if (out.contains("Error") || out.contains("Exception")) {
+                fail(s, "home launch failed: ${out.trim().take(400)}")
+            }
+        }.start()
     }
 
     private fun autoOpen(s: Session) {
@@ -244,7 +255,8 @@ class SessionManager(private val app: Context) {
             s.state = State.RUNNING
             notifyChange()
         } catch (t: Throwable) {
-            s.error = "launch failed: $t"
+            Log.e("SessionHub", "launch stack", t)
+            s.error = "launch failed: ${why(t)}"
             notifyChange()
         }
     }
