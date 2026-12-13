@@ -1,4 +1,3 @@
-
 package dev.personal.sessionhub
 
 import android.app.Application
@@ -22,6 +21,14 @@ class SessionHubApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         BlackBoxCore.get().doCreate()
+    }
+
+    companion object {
+        lateinit var instance: SessionHubApp
+            private set
+
+        val manager: SessionManager by lazy { SessionManager(instance) }
     }
 }
