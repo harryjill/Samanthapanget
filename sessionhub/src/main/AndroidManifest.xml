@@ -10,6 +10,7 @@
     <application
         android:name=".SessionHubApp"
         android:label="SessionHub"
+        android:largeHeap="true"
         android:resizeableActivity="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
