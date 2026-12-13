@@ -44,6 +44,14 @@ jobs:
           grep -q 'sessionhub.display_id' "$F"
           grep -n 'sessionhub.display_id' "$F"
 
+      - name: Allow engine proxy activities on virtual displays
+        run: |
+          M=blackbox/Bcore/src/main/AndroidManifest.xml
+          sed -i -E '/ProxyActivity\$P[0-9]+"/a android:allowEmbedded="true"' "$M"
+          N=$(grep -c 'android:allowEmbedded' "$M")
+          echo "allowEmbedded added to $N activities"
+          test "$N" -gt 0
+
       - name: Add SessionHub module and JitPack repository
         run: |
           cp -r sessionhub blackbox/sessionhub
@@ -89,17 +97,17 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-35" "ndk;29.0.13846066"
 
-      - name: Build debug APK (2 attempts)
+      - name: Build debug APK (3 attempts)
         working-directory: blackbox
         run: |
           chmod +x gradlew
           set -o pipefail
-          for i in 1 2; do
+          for i in 1 2 3; do
             echo "=== attempt $i ===" | tee -a ../build.log
             if ./gradlew -I "$GITHUB_WORKSPACE/init-plugins.gradle" :sessionhub:assembleDebug --no-daemon --stacktrace 2>&1 | tee -a ../build.log; then
               exit 0
             fi
-            sleep 30
+            sleep 60
           done
           exit 1
 
