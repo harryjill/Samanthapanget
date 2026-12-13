@@ -92,6 +92,7 @@ class MainActivity : Activity() {
         applyAwake()
         mgr.onChange = { refreshAll() }
         ui.post(tick)
+        AdbHub.refresh(this)
         updateConnBar()
     }
 
@@ -291,6 +292,26 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun allowBackground() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) {
+                toast("Already allowed")
+                return
+            }
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(android.net.Uri.parse("package:$packageName"))
+            )
+        } catch (t: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (t2: Throwable) {
+                toast("Settings > Apps > SessionHub > Battery > No restrictions")
+            }
+        }
+    }
+
     private fun connectPortDialog() {
         val input = EditText(this)
         input.inputType = InputType.TYPE_CLASS_NUMBER
@@ -344,7 +365,8 @@ class MainActivity : Activity() {
             Ui.button(this, "Disconnect") { AdbHub.disconnect() }
         ))
         c1.addView(buttonRow(
-            Ui.button(this, "Connect with port") { connectPortDialog() }
+            Ui.button(this, "Connect with port") { connectPortDialog() },
+            Ui.button(this, "Allow background") { allowBackground() }
         ))
         col.addView(c1, cardParams())
 
@@ -734,7 +756,10 @@ class MainActivity : Activity() {
         top.gravity = Gravity.CENTER_VERTICAL
         top.setBackgroundColor(Ui.SURFACE)
         top.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6))
-        top.addView(Ui.button(this, "Close") { closeFull() }, rowParams(1f))
+        top.addView(Ui.button(this, "< Dashboard") {
+            closeFull()
+            show(0)
+        }, rowParams(1f))
         top.addView(Ui.button(this, "Apps") { showHome(s) }, rowParams(1f))
         val toggle = Ui.button(this, "Start", true) {
             if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
