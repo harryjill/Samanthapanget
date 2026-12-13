@@ -153,7 +153,6 @@ class SessionManager(private val app: Context) {
                 s.startedAt = SystemClock.elapsedRealtime()
                 s.state = State.RUNNING
                 notifyChange()
-                autoOpen(s)
             } catch (t: Throwable) {
                 Log.e("SessionHub", "start stack", t)
                 fail(s, "start failed: ${why(t)}")
