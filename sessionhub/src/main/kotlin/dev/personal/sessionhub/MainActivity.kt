@@ -758,8 +758,8 @@ class MainActivity : Activity() {
         for (l in limits) c3.addView(Ui.text(this, "- $l", 13f, Ui.MUTED))
         col.addView(c3, cardParams())
 
-        val sv = ScrollView(this)
+                val sv = ScrollView(this)
         sv.addView(col)
         return sv
     }
-} no
+}
