@@ -49,7 +49,8 @@ object Ui {
         b.isAllCaps = false
         b.setTextColor(if (filled) ON_ACCENT else TEXT)
         b.background = round(ctx, if (filled) ACCENT else SURFACE2, 12)
-        b.setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8))
+        b.setPadding(dp(ctx, 6), dp(ctx, 8), dp(ctx, 6), dp(ctx, 8))
+        b.textSize = 13f
         b.minHeight = 0
         b.minimumHeight = 0
         b.setOnClickListener { onClick() }
