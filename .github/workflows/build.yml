@@ -48,9 +48,40 @@ jobs:
         run: |
           cp -r sessionhub blackbox/sessionhub
           printf "\ninclude ':sessionhub'\n" >> blackbox/settings.gradle
-          printf "\ndependencyResolutionManagement {\n    repositories {\n        mavenCentral()\n        maven { url = uri('https://jitpack.io') }\n    }\n}\n" >> blackbox/settings.gradle
-          echo "--- settings.gradle ---"
-          cat blackbox/settings.gradle
+          printf "\ndependencyResolutionManagement {\n    repositories {\n        google()\n        mavenCentral()\n        maven { url = uri('https://jitpack.io') }\n    }\n}\n" >> blackbox/settings.gradle
+
+      - name: Show engine build files (diagnostics)
+        run: |
+          cd blackbox
+          for f in settings.gradle build.gradle gradle.properties gradle/libs.versions.toml gradle/wrapper/gradle-wrapper.properties; do
+            echo "=================== $f ==================="
+            cat "$f" 2>/dev/null || echo "(missing)"
+          done
+
+      # Forces the Gradle Plugin Portal to be the FIRST plugin repository, no matter what the engine declares.
+      - name: Create Gradle init script for plugin repositories
+        run: |
+          cat > "$GITHUB_WORKSPACE/init-plugins.gradle" <<'EOF'
+          beforeSettings { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      gradlePluginPortal()
+                      google()
+                      mavenCentral()
+                  }
+              }
+          }
+          settingsEvaluated { settings ->
+              settings.pluginManagement {
+                  repositories {
+                      gradlePluginPortal()
+                      google()
+                      mavenCentral()
+                  }
+              }
+          }
+          EOF
+          cat "$GITHUB_WORKSPACE/init-plugins.gradle"
 
       - name: Install SDK parts
         run: |
@@ -65,7 +96,7 @@ jobs:
           set -o pipefail
           for i in 1 2; do
             echo "=== attempt $i ===" | tee -a ../build.log
-            if ./gradlew :sessionhub:assembleDebug --no-daemon --stacktrace 2>&1 | tee -a ../build.log; then
+            if ./gradlew -I "$GITHUB_WORKSPACE/init-plugins.gradle" :sessionhub:assembleDebug --no-daemon --stacktrace 2>&1 | tee -a ../build.log; then
               exit 0
             fi
             sleep 30
@@ -75,11 +106,18 @@ jobs:
       - name: Show the real error
         if: failure()
         run: |
-          { grep -E "^e: |error:" build.log | head -20; grep -A12 "What went wrong" build.log | head -30; grep -B2 -A6 "Caused by" build.log | head -60; } > why.txt || true
+          {
+            echo "### Compile errors"
+            grep -E "^e: |error:" build.log | head -30
+            echo
+            echo "### What went wrong"
+            grep -A14 "What went wrong" build.log | head -40
+            echo
+            echo "### Caused by"
+            grep -E "Caused by|Could not (GET|resolve|HEAD)|status code|Read timed out|Connection" build.log | sort -u | head -30
+          } > why.txt || true
           cat why.txt
           cat why.txt >> "$GITHUB_STEP_SUMMARY"
-          MSG=$(sed 's/%/%25/g' why.txt | awk '{printf "%s%%0A", $0}')
-          echo "::error title=Gradle failure::$MSG"
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -89,3 +127,4 @@ jobs:
             blackbox/sessionhub/build/outputs/apk/debug/*.apk
             engine-commit.txt
             build.log
+            why.txt
