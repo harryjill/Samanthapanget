@@ -8,13 +8,13 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 object Ui {
-    val BG = 0xFF111318.toInt()
-    val SURFACE = 0xFF1C1F26.toInt()
-    val SURFACE2 = 0xFF272B34.toInt()
-    val ACCENT = 0xFF8AB4FF.toInt()
-    val ON_ACCENT = 0xFF0B1B33.toInt()
-    val TEXT = 0xFFE8EAED.toInt()
-    val MUTED = 0xFF9AA0A6.toInt()
+    val BG = 0xFF14101C.toInt()
+    val SURFACE = 0xFF1F1A2B.toInt()
+    val SURFACE2 = 0xFF2C2540.toInt()
+    val ACCENT = 0xFFFF8FC8.toInt()
+    val ON_ACCENT = 0xFF2A0B1C.toInt()
+    val TEXT = 0xFFF3EDF7.toInt()
+    val MUTED = 0xFFA99DB8.toInt()
     val OK = 0xFF81C995.toInt()
     val BAD = 0xFFF28B82.toInt()
 
