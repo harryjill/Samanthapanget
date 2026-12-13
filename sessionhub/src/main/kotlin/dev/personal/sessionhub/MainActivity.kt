@@ -442,6 +442,7 @@ class MainActivity : Activity() {
         syncBanner = banner
         col.addView(banner, cardParams())
 
+        val inner = (resources.displayMetrics.widthPixels - Ui.dp(this, 32)) / 2 - Ui.dp(this, 24)
         val grid = LinearLayout(this)
         grid.orientation = LinearLayout.VERTICAL
         var i = 0
@@ -450,11 +451,11 @@ class MainActivity : Activity() {
             row.orientation = LinearLayout.HORIZONTAL
             for (k in 0..1) {
                 val idx = i + k
-                val lp = LinearLayout.LayoutParams(0, Ui.dp(this, 300), 1f)
+                val lp = LinearLayout.LayoutParams(0, WRAP, 1f)
                 val m = Ui.dp(this, 4)
                 lp.setMargins(m, m, m, m)
                 if (idx < mgr.count) {
-                    val t = Tile(mgr.sessions[idx])
+                    val t = Tile(mgr.sessions[idx], inner)
                     tiles.add(t)
                     mgr.sessions[idx].tileView = t.image
                     row.addView(t.root, lp)
@@ -471,34 +472,54 @@ class MainActivity : Activity() {
         return col
     }
 
-    inner class Tile(val s: Session) {
+    inner class Tile(val s: Session, imageWidth: Int) {
         val image = ImageView(this@MainActivity)
-        val root = FrameLayout(this@MainActivity)
+        val root = LinearLayout(this@MainActivity)
         private val title = Ui.text(this@MainActivity, "", 13f, Ui.TEXT, true)
         private val status = Ui.text(this@MainActivity, "", 12f, Ui.MUTED)
         private var shown: Bitmap? = null
 
         init {
             val ctx = this@MainActivity
+            root.orientation = LinearLayout.VERTICAL
+            root.background = Ui.round(ctx, Ui.SURFACE, 12)
+            val pad = Ui.dp(ctx, 8)
+            root.setPadding(pad, pad, pad, pad)
+
+            // header: name on the left, menu on the right
+            val head = LinearLayout(ctx)
+            head.orientation = LinearLayout.HORIZONTAL
+            head.gravity = Gravity.CENTER_VERTICAL
+            head.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+            val more = Ui.text(ctx, "\u22EE", 22f, Ui.TEXT, true)
+            more.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 2))
+            more.setOnClickListener { showMenu(more, s) }
+            head.addView(more, LinearLayout.LayoutParams(WRAP, WRAP))
+            root.addView(head, LinearLayout.LayoutParams(MATCH, WRAP))
+
+            // screen: same shape as the session's virtual display
+            val p = mgr.preset(s.index)
+            val h = (imageWidth * p.h.toFloat() / p.w).toInt().coerceAtMost(Ui.dp(ctx, 380))
             image.scaleType = ImageView.ScaleType.FIT_CENTER
             image.setBackgroundColor(Color.BLACK)
-            root.background = Ui.round(ctx, Ui.SURFACE, 12)
-            root.clipToOutline = true
-            root.addView(image, FrameLayout.LayoutParams(MATCH, MATCH))
+            val ilp = LinearLayout.LayoutParams(MATCH, h)
+            ilp.topMargin = Ui.dp(ctx, 4)
+            root.addView(image, ilp)
 
-            val bar = LinearLayout(ctx)
-            bar.orientation = LinearLayout.VERTICAL
-            bar.setBackgroundColor(0xAA000000.toInt())
-            val p = Ui.dp(ctx, 8)
-            bar.setPadding(p, p / 2, p, p / 2)
-            bar.addView(title)
-            bar.addView(status)
-            root.addView(bar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
-
-            val more = Ui.text(ctx, "\u22EE", 22f, Ui.TEXT, true)
-            more.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 12), Ui.dp(ctx, 6))
-            more.setOnClickListener { showMenu(more, s) }
-            root.addView(more, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+            // status under the screen (tap it to copy the error)
+            status.maxLines = 8
+            status.ellipsize = android.text.TextUtils.TruncateAt.END
+            status.setOnClickListener {
+                val e = s.error
+                if (e != null) {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("SessionHub error", e))
+                    toast("Error copied")
+                }
+            }
+            val slp = LinearLayout.LayoutParams(MATCH, WRAP)
+            slp.topMargin = Ui.dp(ctx, 4)
+            root.addView(status, slp)
 
             root.setOnClickListener { openFull(s.index) }
             refresh()
@@ -680,18 +701,21 @@ class MainActivity : Activity() {
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
         top.setBackgroundColor(Ui.SURFACE)
-        top.addView(Ui.button(this, "Close") { closeFull() }, rowParams())
-        val title = Ui.text(this, "Device ${index + 1}", 15f, Ui.TEXT, true)
-        title.gravity = Gravity.CENTER
-        top.addView(title, rowParams(1f))
-        top.addView(Ui.button(this, "Apps") { showHome(s) }, rowParams())
+        top.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 6))
+        top.addView(Ui.button(this, "Close") { closeFull() }, rowParams(1f))
+        top.addView(Ui.button(this, "Apps") { showHome(s) }, rowParams(1f))
         val toggle = Ui.button(this, "Start", true) {
             if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
         }
         fullToggle = toggle
-        top.addView(toggle, rowParams())
-        top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams())
+        top.addView(toggle, rowParams(1f))
+        top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams(1f))
         col.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val label = Ui.text(this, "Device ${index + 1} - ${mgr.preset(index).label}", 13f, Ui.MUTED, true)
+        label.gravity = Gravity.CENTER
+        label.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4))
+        col.addView(label, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val image = ImageView(this)
         image.scaleType = ImageView.ScaleType.FIT_CENTER
@@ -758,7 +782,7 @@ class MainActivity : Activity() {
         for (l in limits) c3.addView(Ui.text(this, "- $l", 13f, Ui.MUTED))
         col.addView(c3, cardParams())
 
-                val sv = ScrollView(this)
+        val sv = ScrollView(this)
         sv.addView(col)
         return sv
     }
