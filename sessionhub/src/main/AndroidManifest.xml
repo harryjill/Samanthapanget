@@ -28,6 +28,7 @@
         </activity>
         <activity
             android:name=".HomeActivity"
+            android:allowEmbedded="true"
             android:exported="false"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
