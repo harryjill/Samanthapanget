@@ -1,6 +1,8 @@
 package dev.personal.sessionhub
 
+import android.app.ActivityOptions
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.graphics.Bitmap
@@ -85,6 +87,7 @@ class SessionManager(private val app: Context) {
             prefs.edit().putInt("count", v.coerceIn(1, 8)).apply()
         }
 
+    /** Optional: an installed app that is cloned and opened automatically in new sessions. */
     var target: String?
         get() = prefs.getString("target", null)
         set(v) {
@@ -95,6 +98,12 @@ class SessionManager(private val app: Context) {
         get() = prefs.getBoolean("keep_awake", true)
         set(v) {
             prefs.edit().putBoolean("keep_awake", v).apply()
+        }
+
+    var touchSync: Boolean
+        get() = prefs.getBoolean("touch_sync", false)
+        set(v) {
+            prefs.edit().putBoolean("touch_sync", v).apply()
         }
 
     var fps: Int
@@ -128,29 +137,25 @@ class SessionManager(private val app: Context) {
 
     // ---------- start / stop ----------
 
+    /** Starts the session's own screen and shows its home screen on it. */
     fun start(s: Session) {
         if (s.state != State.STOPPED) return
-        val pkg = target
-        if (pkg == null) {
-            s.error = "Pick a target app in Dashboard"
-            notifyChange()
-            return
-        }
         s.error = null
         s.state = State.STARTING
         s.framesSeen = 0
         notifyChange()
-        Thread {
+        main.post {
             try {
-                val inst: Any? = BlackBoxCore.get().isInstalled(pkg, s.userId)
-                if (inst != true) {
-                    BlackBoxCore.get().installPackageAsUser(pkg, s.userId)
-                }
-                main.post { launchApp(s, pkg) }
+                ensureDisplay(s)
+                launchHome(s)
+                s.startedAt = SystemClock.elapsedRealtime()
+                s.state = State.RUNNING
+                notifyChange()
+                autoOpen(s)
             } catch (t: Throwable) {
-                fail(s, "install failed: $t")
+                fail(s, "start failed: $t")
             }
-        }.start()
+        }
     }
 
     fun startAll() {
@@ -187,13 +192,45 @@ class SessionManager(private val app: Context) {
         main.postDelayed({ start(s) }, 1200)
     }
 
+    /** Shows this session's own home screen on its virtual display. */
+    fun launchHome(s: Session) {
+        try {
+            if (s.displayId < 0) return
+            val i = Intent(app, HomeActivity::class.java)
+            i.putExtra("index", s.index)
+            i.data = Uri.parse("sessionhub://home/${s.index}")
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            val o = ActivityOptions.makeBasic()
+            o.setLaunchDisplayId(s.displayId)
+            app.startActivity(i, o.toBundle())
+        } catch (t: Throwable) {
+            fail(s, "home screen launch failed: $t")
+        }
+    }
+
+    private fun autoOpen(s: Session) {
+        val pkg = target ?: return
+        Thread {
+            try {
+                val inst: Any? = BlackBoxCore.get().isInstalled(pkg, s.userId)
+                if (inst != true) {
+                    BlackBoxCore.get().installPackageAsUser(pkg, s.userId)
+                }
+                main.postDelayed({ if (s.state == State.RUNNING) launchApp(s, pkg) }, 1500)
+            } catch (t: Throwable) {
+                Log.w("SessionHub", "auto-open failed: $t")
+            }
+        }.start()
+    }
+
     /** Launches a package of this clone on the session's own virtual display. */
     fun launchApp(s: Session, pkg: String) {
         try {
             ensureDisplay(s)
             val intent = BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(pkg, s.userId)
             if (intent == null) {
-                fail(s, "no launch intent for $pkg")
+                s.error = "no launch intent for $pkg"
+                notifyChange()
                 return
             }
             intent.putExtra("sessionhub.display_id", s.displayId)
@@ -203,11 +240,12 @@ class SessionManager(private val app: Context) {
             s.state = State.RUNNING
             notifyChange()
         } catch (t: Throwable) {
-            fail(s, "launch failed: $t")
+            s.error = "launch failed: $t"
+            notifyChange()
         }
     }
 
-    // ---------- apps inside a clone ----------
+    // ---------- apps inside a session ----------
 
     fun installedIn(s: Session): List<Pair<String, String>> {
         val raw: Any? = try {
@@ -239,9 +277,9 @@ class SessionManager(private val app: Context) {
         Thread {
             val msg = try {
                 val r = BlackBoxCore.get().installPackageAsUser(pkg, s.userId)
-                "Cloned $pkg: ${describe(r)}"
+                "Added $pkg: ${describe(r)}"
             } catch (t: Throwable) {
-                "Clone failed: $t"
+                "Add failed: $t"
             }
             main.post { done(msg) }
         }.start()
