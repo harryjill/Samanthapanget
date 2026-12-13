@@ -39,7 +39,10 @@ import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.Random
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -130,6 +133,7 @@ object AdbHub {
         var m = instance
         if (m == null) {
             m = SessionAdb(app)
+            m.setTimeout(6, TimeUnit.SECONDS)
             instance = m
         }
         return m
@@ -194,24 +198,12 @@ object AdbHub {
 
     private fun connectNow(app: Context, manualPort: Int = -1) {
         state = AdbState.CONNECTING
-        message = "Connecting controls..."
         val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
-        val ports = ArrayList<Int>()
-        if (manualPort > 0) {
-            ports.add(manualPort)
-        } else {
-            val found = discoverOnce(app, "_adb-tls-connect._tcp", 12000)
-            if (found > 0) ports.add(found)
-            val saved = prefs.getInt("last_port", -1)
-            if (saved > 0 && !ports.contains(saved)) ports.add(saved)
-        }
-        if (ports.isEmpty()) {
-            state = AdbState.DISCONNECTED
-            message = "Wireless debugging not found. Keep Wireless debugging ON (Wi-Fi), then tap 'Connect with port' and type the port shown there (IP address & Port)."
-            return
-        }
+        val tried = HashSet<Int>()
         var lastErr = ""
-        for (port in ports) {
+
+        fun attempt(port: Int): Boolean {
+            if (port <= 0 || !tried.add(port)) return false
             try {
                 val m = manager(app)
                 m.connect("127.0.0.1", port)
@@ -219,17 +211,76 @@ object AdbHub {
                 if (out.contains("sessionhub-ok")) {
                     prefs.edit().putInt("last_port", port).apply()
                     state = AdbState.CONNECTED
-                    message = "Wireless debugging connected"
-                    return
+                    message = "Wireless debugging connected (port $port)"
+                    return true
                 }
                 lastErr = "the shell did not answer"
             } catch (t: Throwable) {
                 lastErr = "${t.message}"
                 Log.w("SessionHub", "connect to $port failed: $t")
             }
+            return false
+        }
+
+        if (manualPort > 0) {
+            message = "Connecting to port $manualPort..."
+            if (attempt(manualPort)) return
+            state = AdbState.DISCONNECTED
+            message = "Connect failed on port $manualPort: $lastErr"
+            return
+        }
+
+        // 1) last port that worked (fast when Wireless debugging was not toggled)
+        val saved = prefs.getInt("last_port", -1)
+        if (saved > 0) {
+            message = "Trying the last known port..."
+            if (attempt(saved)) return
+        }
+        // 2) mDNS discovery
+        message = "Searching for Wireless debugging (mDNS)..."
+        val found = discoverOnce(app, "_adb-tls-connect._tcp", 6000)
+        if (attempt(found)) return
+        // 3) scan this phone's own local ports (127.0.0.1 only)
+        message = "Scanning local ports for Wireless debugging..."
+        val open = scanLocalPorts()
+        Log.i("SessionHub", "local open ports: $open")
+        var n = 0
+        for (port in open) {
+            if (port == pairPort) continue
+            if (n >= 8) break
+            n++
+            message = "Trying port $port..."
+            if (attempt(port)) return
         }
         state = AdbState.DISCONNECTED
-        message = "Connect failed: $lastErr. If the port changed, tap 'Connect with port'."
+        message = if (open.isEmpty() && found <= 0)
+            "Wireless debugging not found. Make sure it is ON (Wi-Fi), then tap Connect again. Or use Connect with port."
+        else
+            "Connect failed: $lastErr. Make sure this phone is paired (Start pairing) and Wireless debugging is ON."
+    }
+
+    /** Open TCP ports on this phone's own loopback in the range where Wireless debugging picks its port. */
+    private fun scanLocalPorts(): List<Int> {
+        val open = ConcurrentLinkedQueue<Int>()
+        val pool = Executors.newFixedThreadPool(64)
+        for (p in 32768..65535) {
+            pool.execute {
+                try {
+                    Socket().use { sock ->
+                        sock.connect(InetSocketAddress("127.0.0.1", p), 250)
+                        open.add(p)
+                    }
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        pool.shutdown()
+        try {
+            pool.awaitTermination(25, TimeUnit.SECONDS)
+        } catch (t: Throwable) {
+        }
+        pool.shutdownNow()
+        return open.toList().sorted()
     }
 
     fun disconnect() {
