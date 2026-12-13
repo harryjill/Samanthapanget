@@ -46,6 +46,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class AdbState { DISCONNECTED, PAIRING, CONNECTING, CONNECTED }
@@ -128,11 +129,37 @@ object AdbHub {
     private var instance: SessionAdb? = null
     @Volatile private var appCtx: Context? = null
     private val io = Executors.newSingleThreadExecutor()
+    private val connLock = Any()
+    private val connectBusy = AtomicBoolean(false)
+    @Volatile private var processNoted = false
+
+    /** Writes a line to logcat (tag SessionHub) so Diagnostics can show why the connection dropped. */
+    private fun logEvent(text: String) {
+        Log.i("SessionHub", "adb: $text")
+    }
+
+    private fun isAlive(): Boolean = try {
+        instance?.isConnected() == true
+    } catch (t: Throwable) {
+        false
+    }
 
     @Synchronized
     private fun manager(app: Context): SessionAdb {
         appCtx = app
         var m = instance
+        if (!processNoted) {
+            processNoted = true
+            try {
+                val p = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+                val last = p.getLong("alive_ts", 0L)
+                if (last > 0L) {
+                    val ago = (System.currentTimeMillis() - last) / 1000
+                    logEvent("app process started; the last heartbeat of the previous process was ${ago}s ago")
+                }
+            } catch (t: Throwable) {
+            }
+        }
         if (m == null) {
             m = SessionAdb(app)
             m.setTimeout(6, TimeUnit.SECONDS)
@@ -209,16 +236,30 @@ object AdbHub {
         }
         if (state == AdbState.DISCONNECTED) {
             val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
-            if (prefs.getInt("last_port", -1) > 0) connect(app)
+            if (prefs.getInt("last_port", -1) > 0) connect(app, -1, false)
         }
     }
 
-    fun connect(ctx: Context, port: Int = -1) {
+    fun connect(ctx: Context, port: Int = -1, scan: Boolean = true) {
         val app = ctx.applicationContext
-        Thread { connectNow(app, port) }.start()
+        if (!connectBusy.compareAndSet(false, true)) return
+        Thread {
+            try {
+                connectNow(app, port, scan)
+            } finally {
+                connectBusy.set(false)
+            }
+        }.start()
     }
 
-    private fun connectNow(app: Context, manualPort: Int = -1) {
+    /** Only one connect runs at a time, so they cannot fight each other. */
+    private fun connectNow(app: Context, manualPort: Int = -1, scan: Boolean = true) {
+        synchronized(connLock) { connectLocked(app, manualPort, scan) }
+    }
+
+    private fun connectLocked(app: Context, manualPort: Int, scan: Boolean) {
+        if (state == AdbState.CONNECTED && isAlive()) return
+        logEvent("connecting (manualPort=$manualPort scan=$scan)")
         state = AdbState.CONNECTING
         val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
         val tried = HashSet<Int>()
@@ -234,6 +275,7 @@ object AdbHub {
                     prefs.edit().putInt("last_port", port).apply()
                     state = AdbState.CONNECTED
                     message = "Wireless debugging connected (port $port)"
+                    logEvent("connected on port $port")
                     KeepAliveService.start(app)
                     return true
                 }
@@ -263,9 +305,13 @@ object AdbHub {
         message = "Searching for Wireless debugging (mDNS)..."
         val found = discoverOnce(app, "_adb-tls-connect._tcp", 6000)
         if (attempt(found)) return
-        // 3) scan this phone's own local ports (127.0.0.1 only)
-        message = "Scanning local ports for Wireless debugging..."
-        val open = scanLocalPorts()
+        // 3) scan this phone's own local ports (127.0.0.1 only); skipped for automatic reconnects
+        val open = if (scan) {
+            message = "Scanning local ports for Wireless debugging..."
+            scanLocalPorts()
+        } else {
+            emptyList()
+        }
         Log.i("SessionHub", "local open ports: $open")
         var n = 0
         for (port in open) {
@@ -307,6 +353,7 @@ object AdbHub {
     }
 
     fun disconnect() {
+        logEvent("disconnect() called")
         try {
             instance?.disconnect()
         } catch (t: Throwable) {
@@ -325,32 +372,50 @@ object AdbHub {
 
     fun key(display: Int, code: Int) = input("input -d $display keyevent $code")
 
-    /** Blocking. Call from a background thread. Returns the shell output, or null if not connected. */
+    /** Blocking. Call from a background thread. Reconnects by itself if the connection dropped. Returns the shell output, or null. */
     fun execBlocking(cmd: String): String? {
-        if (state != AdbState.CONNECTED) return null
-        val m = instance ?: return null
-        return try {
-            runShell(m, cmd)
-        } catch (t: Throwable) {
-            state = AdbState.DISCONNECTED
-            message = "Connection lost: ${t.message}"
-            val app = appCtx
-            if (app == null) {
-                null
-            } else {
-                connectNow(app)
-                val m2 = instance
-                if (state == AdbState.CONNECTED && m2 != null) {
-                    try {
-                        runShell(m2, cmd)
-                    } catch (t2: Throwable) {
-                        null
-                    }
-                } else {
-                    null
-                }
+        val app = appCtx
+        for (round in 0..1) {
+            if (state != AdbState.CONNECTED || !isAlive()) {
+                if (app == null) return null
+                logEvent("exec: not connected, reconnecting (round $round)")
+                connectNow(app, -1, false)
+                if (state != AdbState.CONNECTED) return null
+            }
+            val m = instance ?: return null
+            try {
+                return runShell(m, cmd)
+            } catch (t: Throwable) {
+                logEvent("exec failed: $t")
+                state = AdbState.DISCONNECTED
+                message = "Connection lost: ${t.message}"
             }
         }
+        return null
+    }
+
+    /** Called every few seconds by KeepAliveService: proves the connection is alive, or reconnects. Background thread only. */
+    fun heartbeat(ctx: Context) {
+        val app = ctx.applicationContext
+        try {
+            app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+                .edit().putLong("alive_ts", System.currentTimeMillis()).apply()
+        } catch (t: Throwable) {
+        }
+        if (state == AdbState.CONNECTING || state == AdbState.PAIRING) return
+        if (state == AdbState.CONNECTED) {
+            val ok = try {
+                val m = instance
+                m != null && m.isConnected() && runShell(m, "echo hb").contains("hb")
+            } catch (t: Throwable) {
+                logEvent("heartbeat failed: $t")
+                false
+            }
+            if (ok) return
+            state = AdbState.DISCONNECTED
+            message = "Connection lost - reconnecting..."
+        }
+        refresh(app)
     }
 
     private fun input(cmd: String) {
@@ -360,8 +425,10 @@ object AdbHub {
             try {
                 runShell(m, cmd)
             } catch (t: Throwable) {
+                logEvent("input failed: $t")
                 state = AdbState.DISCONNECTED
                 message = "Connection lost: ${t.message}"
+                appCtx?.let { connect(it, -1, false) }
             }
         }
     }
