@@ -29,7 +29,7 @@
         <activity
             android:name=".HomeActivity"
             android:allowEmbedded="true"
-            android:exported="false"
+            android:exported="true"
             android:excludeFromRecents="true"
             android:resizeableActivity="true"
             android:taskAffinity=""
