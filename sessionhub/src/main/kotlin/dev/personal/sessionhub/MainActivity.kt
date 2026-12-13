@@ -1,190 +1,765 @@
 package dev.personal.sessionhub
 
+import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.hardware.display.DisplayManager
-import android.hardware.display.VirtualDisplay
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
-import android.util.Log
-import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
-import android.widget.ArrayAdapter
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ScrollView
-import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
-import top.niunaijun.blackbox.BlackBoxCore
+import android.widget.Toast
+import kotlin.math.hypot
+
+private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+private const val REQ_APK = 77
+private const val DARK = AlertDialog.THEME_DEVICE_DEFAULT_DARK
 
 class MainActivity : Activity() {
 
-    private lateinit var spinner: Spinner
-    private lateinit var logView: TextView
-    private val apps = ArrayList<Pair<String, String>>() // label to package name
-    private val surfaces = arrayOfNulls<Surface>(2)
-    private val displays = arrayOfNulls<VirtualDisplay>(2)
+    private lateinit var mgr: SessionManager
+    private lateinit var content: FrameLayout
+    private lateinit var overlay: FrameLayout
+    private val ui = Handler(Looper.getMainLooper())
+    private val navButtons = ArrayList<TextView>()
+    private val tiles = ArrayList<Tile>()
+    private val hostApps = ArrayList<Pair<String, String>>()
+    private var statusLine: TextView? = null
+    private var connectStatus: TextView? = null
+    private var syncBanner: TextView? = null
+    private var fullIndex = -1
+    private var fullToggle: Button? = null
+    private var pendingInstall = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        loadApps()
+        mgr = SessionHubApp.manager
+        window.statusBarColor = Ui.BG
+        window.navigationBarColor = Ui.BG
+        loadHostApps()
 
-        val density = resources.displayMetrics.density
-        val pad = (16 * density).toInt()
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-        }
-        root.addView(TextView(this).apply {
-            text = "SessionHub - Phase 2 spike: clone on its own display"
-            textSize = 18f
-        })
-
-        spinner = Spinner(this)
-        spinner.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            apps.map { "${it.first}  (${it.second})" }
-        )
-        root.addView(spinner)
-
-        root.addView(button("Clone #1 on its own display") { cloneOnDisplay(0) })
-        root.addView(button("Clone #2 on its own display") { cloneOnDisplay(1) })
-        root.addView(button("Stop both") { stopBoth() })
-
-        val tiles = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val tileParams = { LinearLayout.LayoutParams(0, (360 * density).toInt(), 1f).apply { setMargins(4, 4, 4, 4) } }
-        tiles.addView(tile(0), tileParams())
-        tiles.addView(tile(1), tileParams())
-        root.addView(tiles)
-
-        logView = TextView(this).apply { textSize = 12f }
-        val scroll = ScrollView(this)
-        scroll.addView(logView)
-        root.addView(
-            scroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        )
-        setContentView(root)
+        val stack = FrameLayout(this)
+        stack.setBackgroundColor(Ui.BG)
+        val column = LinearLayout(this)
+        column.orientation = LinearLayout.VERTICAL
+        content = FrameLayout(this)
+        column.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        column.addView(buildNav(), LinearLayout.LayoutParams(MATCH, WRAP))
+        overlay = FrameLayout(this)
+        overlay.setBackgroundColor(Color.BLACK)
+        overlay.visibility = View.GONE
+        overlay.isClickable = true
+        stack.addView(column, FrameLayout.LayoutParams(MATCH, MATCH))
+        stack.addView(overlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        setContentView(stack)
+        show(0)
     }
 
-    private fun tile(index: Int): SurfaceView = SurfaceView(this).apply {
-        holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) {
-                surfaces[index] = h.surface
-            }
-
-            override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {}
-
-            override fun surfaceDestroyed(h: SurfaceHolder) {
-                displays[index]?.release()
-                displays[index] = null
-                surfaces[index] = null
-            }
-        })
+    override fun onResume() {
+        super.onResume()
+        applyAwake()
+        mgr.onChange = { refreshAll() }
+        ui.post(tick)
     }
 
-    private fun button(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            setOnClickListener { onClick() }
-        }
+    override fun onPause() {
+        super.onPause()
+        ui.removeCallbacks(tick)
+        mgr.onChange = null
+    }
 
-    private fun loadApps() {
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (fullIndex >= 0) closeFull() else super.onBackPressed()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_APK && resultCode == RESULT_OK) {
+            val uri = data?.data
+            val s = mgr.sessions.getOrNull(pendingInstall)
+            if (uri != null && s != null) {
+                toast("Installing into device ${s.index + 1}...")
+                mgr.installApk(s, uri) { toast(it) }
+            }
+        }
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            val st = mgr.sample()
+            val cpu = "%.1f".format(st.cpu)
+            val ups = "%.1f".format(st.ups)
+            statusLine?.text =
+                "${mgr.count} sessions, ${mgr.running()} running - ${st.cores} CPU cores, CPU $cpu% - $ups updates/s"
+            connectStatus?.text = "Status: ${AdbHub.state.name.lowercase()} - ${AdbHub.message}"
+            syncBanner?.text = syncText()
+            refreshAll()
+            ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun refreshAll() {
+        for (t in tiles) t.refresh()
+        val i = fullIndex
+        if (i >= 0) {
+            fullToggle?.text = if (mgr.sessions[i].state == State.STOPPED) "Start" else "Stop"
+        }
+    }
+
+    private fun applyAwake() {
+        if (mgr.keepAwake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun toast(msg: String) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    private fun loadHostApps() {
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val found = packageManager.queryIntentActivities(intent, 0)
             .map { it.loadLabel(packageManager).toString() to it.activityInfo.packageName }
             .filter { it.second != packageName }
             .distinctBy { it.second }
             .sortedBy { it.first.lowercase() }
-        apps.addAll(found)
+        hostApps.addAll(found)
     }
 
-    private fun append(line: String) {
-        Log.i("SessionHub", line)
-        logView.append(line + "\n")
+    // ---------- navigation ----------
+
+    private fun buildNav(): LinearLayout {
+        val bar = LinearLayout(this)
+        bar.orientation = LinearLayout.HORIZONTAL
+        bar.setBackgroundColor(Ui.SURFACE)
+        val names = listOf("Dashboard", "Sessions", "About")
+        navButtons.clear()
+        names.forEachIndexed { i, n ->
+            val t = Ui.text(this, n, 14f, Ui.MUTED, true)
+            t.gravity = Gravity.CENTER
+            t.setPadding(0, Ui.dp(this, 14), 0, Ui.dp(this, 14))
+            t.setOnClickListener { show(i) }
+            navButtons.add(t)
+            bar.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+        }
+        return bar
     }
 
-    private fun selectedPackage(): String? = apps.getOrNull(spinner.selectedItemPosition)?.second
+    private fun show(p: Int) {
+        for (s in mgr.sessions) s.tileView = null
+        tiles.clear()
+        statusLine = null
+        connectStatus = null
+        syncBanner = null
+        content.removeAllViews()
+        val v: View = when (p) {
+            0 -> dashboardView()
+            1 -> sessionsView()
+            else -> aboutView()
+        }
+        content.addView(v, FrameLayout.LayoutParams(MATCH, MATCH))
+        navButtons.forEachIndexed { i, t -> t.setTextColor(if (i == p) Ui.ACCENT else Ui.MUTED) }
+    }
 
-    private fun cloneOnDisplay(userId: Int) {
-        val pkg = selectedPackage()
-        val n = userId + 1
-        if (pkg == null) {
-            append("No app selected")
-            return
+    private fun pageColumn(): LinearLayout {
+        val c = LinearLayout(this)
+        c.orientation = LinearLayout.VERTICAL
+        val pad = Ui.dp(this, 16)
+        c.setPadding(pad, pad, pad, pad)
+        return c
+    }
+
+    private fun cardParams(): LinearLayout.LayoutParams {
+        val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+        lp.topMargin = Ui.dp(this, 12)
+        return lp
+    }
+
+    private fun rowParams(weight: Float = 0f): LinearLayout.LayoutParams {
+        val lp = LinearLayout.LayoutParams(if (weight > 0f) 0 else WRAP, WRAP, weight)
+        lp.leftMargin = Ui.dp(this, 4)
+        lp.rightMargin = Ui.dp(this, 4)
+        return lp
+    }
+
+    private fun buttonRow(vararg buttons: Button): LinearLayout {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        for (b in buttons) row.addView(b, rowParams(1f))
+        return row
+    }
+
+    // ---------- dashboard ----------
+
+    private fun targetLabel(): String {
+        val t = mgr.target ?: return "Auto-open app: none"
+        val name = hostApps.firstOrNull { it.second == t }?.first ?: t
+        return "Auto-open app: $name"
+    }
+
+    private fun pickHostApp(title: String, onPick: (String) -> Unit) {
+        val labels = hostApps.map { "${it.first}  (${it.second})" }.toTypedArray()
+        AlertDialog.Builder(this, DARK)
+            .setTitle(title)
+            .setItems(labels) { _, which -> onPick(hostApps[which].second) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 5)
         }
-        val surface = surfaces[userId]
-        if (surface == null || !surface.isValid) {
-            append("Clone #$n: tile surface not ready")
-            return
+    }
+
+    private fun openDeveloperOptions() {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+        } catch (t: Throwable) {
+            toast("Open Settings > Developer options > Wireless debugging yourself.")
         }
-        append("Clone #$n: installing $pkg ...")
-        Thread {
-            try {
-                val installed = BlackBoxCore.get().installPackageAsUser(pkg, userId)
-                runOnUiThread {
-                    append("Clone #$n: install result = $installed")
-                    launchOnDisplay(pkg, userId)
+    }
+
+    private fun enterCodeDialog() {
+        val input = EditText(this)
+        input.inputType = InputType.TYPE_CLASS_NUMBER
+        input.hint = "6-digit code"
+        AlertDialog.Builder(this, DARK)
+            .setTitle("Pairing code")
+            .setView(input)
+            .setPositiveButton("Pair") { _, _ ->
+                val code = input.text.toString()
+                val app = applicationContext
+                Thread { AdbHub.pairWithCode(app, code) }.start()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun dashboardView(): View {
+        val col = pageColumn()
+        col.addView(Ui.text(this, "SessionHub", 24f, Ui.TEXT, true))
+        col.addView(Ui.text(this, "Sessions that act like small phones: own screen, own home screen, own apps.", 13f, Ui.MUTED))
+
+        val c1 = Ui.card(this)
+        c1.addView(Ui.text(this, "Connect controls", 16f, Ui.TEXT, true))
+        val cs = Ui.text(this, "", 13f, Ui.MUTED)
+        connectStatus = cs
+        c1.addView(cs)
+        c1.addView(
+            Ui.text(
+                this,
+                "1) Developer options > Wireless debugging ON (needs Wi-Fi).\n" +
+                    "2) Tap Start pairing.\n" +
+                    "3) In Wireless debugging tap 'Pair device with pairing code'.\n" +
+                    "4) Type the 6-digit code in the notification (or tap Enter code).\n" +
+                    "5) Tap Connect if it does not connect by itself.",
+                12f, Ui.MUTED
+            )
+        )
+        c1.addView(buttonRow(
+            Ui.button(this, "Developer options") { openDeveloperOptions() },
+            Ui.button(this, "Start pairing", true) {
+                askNotifications()
+                AdbHub.startPairing(this)
+            }
+        ))
+        c1.addView(buttonRow(
+            Ui.button(this, "Enter code") { enterCodeDialog() },
+            Ui.button(this, "Connect") { AdbHub.connect(this) },
+            Ui.button(this, "Disconnect") { AdbHub.disconnect() }
+        ))
+        col.addView(c1, cardParams())
+
+        val c2 = Ui.card(this)
+        c2.addView(Ui.text(this, "Optional auto-open", 16f, Ui.TEXT, true))
+        c2.addView(Ui.text(this, "Normally you install apps inside each device (3-dot menu > Apps / home screen). Or pick an app of this phone to copy in and open automatically.", 12f, Ui.MUTED))
+        val targetBtn = Ui.button(this, targetLabel(), false) { }
+        targetBtn.setOnClickListener {
+            pickHostApp("App to open automatically") { pkg ->
+                mgr.target = pkg
+                targetBtn.text = targetLabel()
+            }
+        }
+        c2.addView(targetBtn, LinearLayout.LayoutParams(MATCH, WRAP))
+        c2.addView(Ui.button(this, "No auto-open") {
+            mgr.target = null
+            targetBtn.text = targetLabel()
+        }, LinearLayout.LayoutParams(MATCH, WRAP))
+        col.addView(c2, cardParams())
+
+        val c3 = Ui.card(this)
+        c3.addView(Ui.text(this, "Number of sessions (1-8)", 16f, Ui.TEXT, true))
+        val countText = Ui.text(this, "${mgr.count}", 20f, Ui.TEXT, true)
+        countText.gravity = Gravity.CENTER
+        val row3 = LinearLayout(this)
+        row3.orientation = LinearLayout.HORIZONTAL
+        row3.gravity = Gravity.CENTER_VERTICAL
+        row3.addView(Ui.button(this, "-") {
+            mgr.setCount(mgr.count - 1)
+            countText.text = "${mgr.count}"
+        }, rowParams())
+        row3.addView(countText, rowParams(1f))
+        row3.addView(Ui.button(this, "+") {
+            mgr.setCount(mgr.count + 1)
+            countText.text = "${mgr.count}"
+        }, rowParams())
+        c3.addView(row3, LinearLayout.LayoutParams(MATCH, WRAP))
+        col.addView(c3, cardParams())
+
+        val c4 = Ui.card(this)
+        c4.addView(Ui.text(this, "Quality for all sessions", 16f, Ui.TEXT, true))
+        c4.addView(Ui.text(this, "Lower quality = less lag with many sessions. Running sessions restart.", 13f, Ui.MUTED))
+        val row4 = LinearLayout(this)
+        row4.orientation = LinearLayout.HORIZONTAL
+        for (p in Presets.ALL) {
+            row4.addView(Ui.button(this, p.label) {
+                mgr.setAllPresets(p)
+                toast("Quality: ${p.label} ${p.w}x${p.h}")
+            }, rowParams(1f))
+        }
+        c4.addView(row4, LinearLayout.LayoutParams(MATCH, WRAP))
+        col.addView(c4, cardParams())
+
+        val c5 = Ui.card(this)
+        c5.addView(Ui.text(this, "Settings", 16f, Ui.TEXT, true))
+        val sw = Switch(this)
+        sw.text = "Keep screen on"
+        sw.setTextColor(Ui.TEXT)
+        sw.isChecked = mgr.keepAwake
+        sw.setOnCheckedChangeListener { _, on ->
+            mgr.keepAwake = on
+            applyAwake()
+        }
+        c5.addView(sw, LinearLayout.LayoutParams(MATCH, WRAP))
+        c5.addView(Ui.text(this, "Preview rate (frames per second per tile)", 13f, Ui.MUTED))
+        val row5 = LinearLayout(this)
+        row5.orientation = LinearLayout.HORIZONTAL
+        for (f in listOf(2, 4, 8)) {
+            row5.addView(Ui.button(this, "$f fps") {
+                mgr.fps = f
+                toast("Preview rate: $f fps")
+            }, rowParams(1f))
+        }
+        c5.addView(row5, LinearLayout.LayoutParams(MATCH, WRAP))
+        col.addView(c5, cardParams())
+
+        col.addView(buttonRow(
+            Ui.button(this, "Start all", true) { mgr.startAll() },
+            Ui.button(this, "Stop all") { mgr.stopAll() }
+        ), cardParams())
+
+        val st = Ui.text(this, "", 12f, Ui.MUTED)
+        statusLine = st
+        col.addView(st, cardParams())
+
+        val sv = ScrollView(this)
+        sv.addView(col)
+        return sv
+    }
+
+    // ---------- sessions ----------
+
+    private fun statusOf(s: Session): String {
+        val e = s.error
+        if (e != null) return "Error: $e"
+        return when (s.state) {
+            State.STOPPED -> "Stopped"
+            State.STARTING -> "Starting..."
+            State.RUNNING ->
+                if (s.framesSeen > 0) "Live"
+                else if (SystemClock.elapsedRealtime() - s.startedAt > 8000) "Running - no picture yet (see Diagnostics)"
+                else "Waiting for picture..."
+        }
+    }
+
+    private fun statusColor(s: Session): Int {
+        if (s.error != null) return Ui.BAD
+        if (s.state == State.RUNNING && s.framesSeen > 0) return Ui.OK
+        return Ui.MUTED
+    }
+
+    private fun syncText(): String = when {
+        AdbHub.state != AdbState.CONNECTED -> "Touch not connected - tap to open Connect controls"
+        mgr.touchSync -> "Touch sync on - tap to turn off"
+        else -> "Touch sync off - tap to turn on"
+    }
+
+    private fun sessionsView(): View {
+        val col = pageColumn()
+        val header = LinearLayout(this)
+        header.orientation = LinearLayout.HORIZONTAL
+        header.gravity = Gravity.CENTER_VERTICAL
+        header.addView(Ui.text(this, "Sessions", 22f, Ui.TEXT, true), LinearLayout.LayoutParams(0, WRAP, 1f))
+        header.addView(Ui.button(this, "Start all", true) { mgr.startAll() }, rowParams())
+        header.addView(Ui.button(this, "Stop all") { mgr.stopAll() }, rowParams())
+        col.addView(header, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val st = Ui.text(this, "", 12f, Ui.MUTED)
+        statusLine = st
+        col.addView(st, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val banner = Ui.text(this, syncText(), 12f, Ui.TEXT)
+        banner.background = Ui.round(this, Ui.SURFACE, 10)
+        val bp = Ui.dp(this, 10)
+        banner.setPadding(bp, bp, bp, bp)
+        banner.setOnClickListener {
+            if (AdbHub.state != AdbState.CONNECTED) {
+                show(0)
+            } else {
+                mgr.touchSync = !mgr.touchSync
+                syncBanner?.text = syncText()
+            }
+        }
+        syncBanner = banner
+        col.addView(banner, cardParams())
+
+        val grid = LinearLayout(this)
+        grid.orientation = LinearLayout.VERTICAL
+        var i = 0
+        while (i < mgr.count) {
+            val row = LinearLayout(this)
+            row.orientation = LinearLayout.HORIZONTAL
+            for (k in 0..1) {
+                val idx = i + k
+                val lp = LinearLayout.LayoutParams(0, Ui.dp(this, 300), 1f)
+                val m = Ui.dp(this, 4)
+                lp.setMargins(m, m, m, m)
+                if (idx < mgr.count) {
+                    val t = Tile(mgr.sessions[idx])
+                    tiles.add(t)
+                    mgr.sessions[idx].tileView = t.image
+                    row.addView(t.root, lp)
+                } else {
+                    row.addView(View(this), lp)
                 }
-            } catch (t: Throwable) {
-                runOnUiThread { append("Clone #$n: install failed: $t") }
+            }
+            grid.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+            i += 2
+        }
+        val sv = ScrollView(this)
+        sv.addView(grid)
+        col.addView(sv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        return col
+    }
+
+    inner class Tile(val s: Session) {
+        val image = ImageView(this@MainActivity)
+        val root = FrameLayout(this@MainActivity)
+        private val title = Ui.text(this@MainActivity, "", 13f, Ui.TEXT, true)
+        private val status = Ui.text(this@MainActivity, "", 12f, Ui.MUTED)
+        private var shown: Bitmap? = null
+
+        init {
+            val ctx = this@MainActivity
+            image.scaleType = ImageView.ScaleType.FIT_CENTER
+            image.setBackgroundColor(Color.BLACK)
+            root.background = Ui.round(ctx, Ui.SURFACE, 12)
+            root.clipToOutline = true
+            root.addView(image, FrameLayout.LayoutParams(MATCH, MATCH))
+
+            val bar = LinearLayout(ctx)
+            bar.orientation = LinearLayout.VERTICAL
+            bar.setBackgroundColor(0xAA000000.toInt())
+            val p = Ui.dp(ctx, 8)
+            bar.setPadding(p, p / 2, p, p / 2)
+            bar.addView(title)
+            bar.addView(status)
+            root.addView(bar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+
+            val more = Ui.text(ctx, "\u22EE", 22f, Ui.TEXT, true)
+            more.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 6), Ui.dp(ctx, 12), Ui.dp(ctx, 6))
+            more.setOnClickListener { showMenu(more, s) }
+            root.addView(more, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+
+            root.setOnClickListener { openFull(s.index) }
+            refresh()
+        }
+
+        fun refresh() {
+            val f = s.frame
+            if (f !== shown) {
+                shown = f
+                image.setImageBitmap(f)
+            }
+            title.text = "Device ${s.index + 1} - ${mgr.preset(s.index).label}"
+            status.text = statusOf(s)
+            status.setTextColor(statusColor(s))
+        }
+    }
+
+    private fun showMenu(anchor: View, s: Session) {
+        val pm = PopupMenu(this, anchor)
+        val m = pm.menu
+        m.add(0, 1, 0, "Open full screen")
+        m.add(0, 2, 0, "Apps / home screen")
+        m.add(0, 3, 0, if (s.state == State.STOPPED) "Start" else "Stop")
+        m.add(0, 4, 0, "Restart")
+        m.add(0, 6, 0, "Show device home")
+        val q = m.addSubMenu("Quality (${mgr.preset(s.index).label})")
+        Presets.ALL.forEachIndexed { i, p -> q.add(0, 10 + i, 0, "${p.label} ${p.w}x${p.h}") }
+        m.add(0, 5, 0, "Diagnostics")
+        pm.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> openFull(s.index)
+                2 -> showHome(s)
+                3 -> if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
+                4 -> mgr.restart(s)
+                5 -> showDiagnostics()
+                6 -> mgr.launchHome(s)
+                10, 11, 12 -> mgr.setPreset(s, Presets.ALL[item.itemId - 10])
+            }
+            true
+        }
+        pm.show()
+    }
+
+    // ---------- apps inside a device ----------
+
+    private fun showHome(s: Session) {
+        val apps = mgr.installedIn(s)
+        val labels = ArrayList<String>()
+        labels.add("+ Install APK file...")
+        labels.add("+ Add an app from this phone...")
+        for (a in apps) labels.add("${a.first}\n${a.second}")
+        AlertDialog.Builder(this, DARK)
+            .setTitle("Device ${s.index + 1} - apps")
+            .setItems(labels.toTypedArray()) { _, which ->
+                when (which) {
+                    0 -> {
+                        pendingInstall = s.index
+                        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        i.addCategory(Intent.CATEGORY_OPENABLE)
+                        i.type = "*/*"
+                        startActivityForResult(i, REQ_APK)
+                    }
+                    1 -> pickHostApp("Add to device ${s.index + 1}") { pkg ->
+                        toast("Adding...")
+                        mgr.cloneApp(s, pkg) { toast(it) }
+                    }
+                    else -> mgr.launchApp(s, apps[which - 2].second)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showDiagnostics() {
+        Thread {
+            val out = mgr.readLog()
+            runOnUiThread {
+                AlertDialog.Builder(this, DARK)
+                    .setTitle("Engine log")
+                    .setMessage(out)
+                    .setPositiveButton("Copy") { _, _ ->
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("SessionHub log", out))
+                        toast("Copied")
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
             }
         }.start()
     }
 
-    private fun launchOnDisplay(pkg: String, userId: Int) {
-        val n = userId + 1
-        try {
-            var vd = displays[userId]
-            if (vd == null) {
-                val surface = surfaces[userId]
-                if (surface == null || !surface.isValid) {
-                    append("Clone #$n: tile surface lost")
-                    return
+    // ---------- full screen + touch ----------
+
+    private fun volume(up: Boolean) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        am.adjustStreamVolume(
+            AudioManager.STREAM_MUSIC,
+            if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+            AudioManager.FLAG_SHOW_UI
+        )
+    }
+
+    private fun targetsFor(master: Session): List<Session> {
+        val out = LinkedHashSet<Session>()
+        out.add(master)
+        if (mgr.touchSync) {
+            for (t in mgr.sessions.take(mgr.count)) {
+                if (t.state == State.RUNNING && t.displayId >= 0) out.add(t)
+            }
+        }
+        return out.toList()
+    }
+
+    private fun toFraction(v: View, f: Bitmap, x: Float, y: Float): Pair<Float, Float>? {
+        val scale = minOf(v.width.toFloat() / f.width, v.height.toFloat() / f.height)
+        if (scale <= 0f) return null
+        val ox = (v.width - f.width * scale) / 2f
+        val oy = (v.height - f.height * scale) / 2f
+        val px = (x - ox) / scale
+        val py = (y - oy) / scale
+        if (px < 0f || py < 0f || px > f.width || py > f.height) return null
+        return Pair(px / f.width, py / f.height)
+    }
+
+    private fun dispatchTouch(master: Session, a: Pair<Float, Float>, b: Pair<Float, Float>, durMs: Long) {
+        if (AdbHub.state != AdbState.CONNECTED) {
+            toast("Touch not connected. Dashboard > Connect controls.")
+            return
+        }
+        val mf = master.frame ?: return
+        val moved = hypot((b.first - a.first) * mf.width, (b.second - a.second) * mf.height)
+        val isTap = moved < 24f && durMs < 500
+        val ms = durMs.coerceIn(100L, 2000L)
+        for (t in targetsFor(master)) {
+            val f = t.frame ?: continue
+            val x1 = (a.first * f.width).toInt()
+            val y1 = (a.second * f.height).toInt()
+            val x2 = (b.first * f.width).toInt()
+            val y2 = (b.second * f.height).toInt()
+            if (isTap) AdbHub.tap(t.displayId, x1, y1)
+            else AdbHub.swipe(t.displayId, x1, y1, x2, y2, ms)
+        }
+    }
+
+    private fun attachTouch(image: ImageView, s: Session) {
+        var downX = 0f
+        var downY = 0f
+        var downT = 0L
+        image.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    downT = ev.eventTime
                 }
-                val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-                vd = dm.createVirtualDisplay(
-                    "SessionHub-$n", 540, 960, 320, surface,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                        DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
-                )
-                displays[userId] = vd
+                MotionEvent.ACTION_UP -> {
+                    val f = s.frame
+                    if (f != null) {
+                        val a = toFraction(v, f, downX, downY)
+                        val b = toFraction(v, f, ev.x, ev.y)
+                        if (a != null && b != null) dispatchTouch(s, a, b, ev.eventTime - downT)
+                    }
+                }
             }
-            if (vd == null) {
-                append("Clone #$n: createVirtualDisplay returned null")
-                return
-            }
-            val displayId = vd.display.displayId
-            append("Clone #$n: virtual display id = $displayId")
-
-            val launch = BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(pkg, userId)
-            if (launch == null) {
-                append("Clone #$n: no launch intent for $pkg")
-                return
-            }
-            launch.putExtra("sessionhub.display_id", displayId)
-            BlackBoxCore.get().startActivity(launch, userId)
-            append("Clone #$n: start requested on display $displayId")
-        } catch (t: Throwable) {
-            append("Clone #$n: launch on display failed: $t")
+            true
         }
     }
 
-    private fun stopBoth() {
-        val pkg = selectedPackage() ?: return
-        for (userId in 0..1) {
-            try {
-                BlackBoxCore.get().stopPackage(pkg, userId)
-                displays[userId]?.release()
-                displays[userId] = null
-                append("Clone #${userId + 1}: stopped")
-            } catch (t: Throwable) {
-                append("Clone #${userId + 1}: stop failed: $t")
-            }
+    private fun openFull(index: Int) {
+        val s = mgr.sessions[index]
+        fullIndex = index
+        overlay.removeAllViews()
+
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setBackgroundColor(Color.BLACK)
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setBackgroundColor(Ui.SURFACE)
+        top.addView(Ui.button(this, "Close") { closeFull() }, rowParams())
+        val title = Ui.text(this, "Device ${index + 1}", 15f, Ui.TEXT, true)
+        title.gravity = Gravity.CENTER
+        top.addView(title, rowParams(1f))
+        top.addView(Ui.button(this, "Apps") { showHome(s) }, rowParams())
+        val toggle = Ui.button(this, "Start", true) {
+            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
         }
+        fullToggle = toggle
+        top.addView(toggle, rowParams())
+        top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams())
+        col.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val image = ImageView(this)
+        image.scaleType = ImageView.ScaleType.FIT_CENTER
+        image.setBackgroundColor(Color.BLACK)
+        image.setImageBitmap(s.frame)
+        attachTouch(image, s)
+        s.fullView = image
+        col.addView(image, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        val bottom = LinearLayout(this)
+        bottom.orientation = LinearLayout.HORIZONTAL
+        bottom.setBackgroundColor(Ui.SURFACE)
+        bottom.addView(Ui.button(this, "Back") {
+            for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
+        }, rowParams(1f))
+        bottom.addView(Ui.button(this, "Home") {
+            for (t in targetsFor(s)) mgr.launchHome(t)
+        }, rowParams(1f))
+        bottom.addView(Ui.button(this, "Vol -") { volume(false) }, rowParams(1f))
+        bottom.addView(Ui.button(this, "Vol +") { volume(true) }, rowParams(1f))
+        col.addView(bottom, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        overlay.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay.visibility = View.VISIBLE
+        refreshAll()
     }
-}
+
+    private fun closeFull() {
+        mgr.sessions.getOrNull(fullIndex)?.fullView = null
+        fullIndex = -1
+        fullToggle = null
+        overlay.removeAllViews()
+        overlay.visibility = View.GONE
+        refreshAll()
+    }
+
+    // ---------- about ----------
+
+    private fun aboutView(): View {
+        val col = pageColumn()
+        col.addView(Ui.text(this, "About SessionHub", 22f, Ui.TEXT, true))
+
+        val c1 = Ui.card(this)
+        c1.addView(Ui.text(this, "Version 0.3.0 (personal use, debug build)", 14f, Ui.TEXT))
+        c1.addView(Ui.text(this, "Engine: BlackBox virtual engine, community fork ALEX5402/NewBlackbox, Apache-2.0, built from source. Unaudited fork. Wireless debugging client: libadb-android 3.1.1 (Apache-2.0 chosen), spake2-java (LGPL-3.0), Conscrypt 2.5.3 (Apache-2.0).", 13f, Ui.MUTED))
+        col.addView(c1, cardParams())
+
+        val c2 = Ui.card(this)
+        c2.addView(Ui.text(this, "Permissions", 16f, Ui.TEXT, true))
+        c2.addView(Ui.text(this, "INTERNET: apps inside the sessions need it. POST_NOTIFICATIONS: the pairing notification with the code field. ACCESS_WIFI_STATE and CHANGE_WIFI_MULTICAST_STATE: find the Wireless debugging service on this phone. No analytics, ads or remote code. The pairing code is never stored.", 13f, Ui.MUTED))
+        col.addView(c2, cardParams())
+
+        val c3 = Ui.card(this)
+        c3.addView(Ui.text(this, "Honest limits", 16f, Ui.TEXT, true))
+        val limits = listOf(
+            "A session is a virtual space (own screen, home screen, apps), not a separate real phone. All sessions share this phone's IP, hardware and device ID.",
+            "Engine officially supports Android 5-12. Android 13+ is unverified and may crash.",
+            "Whether apps render on a virtual display depends on your phone. A black tile means Android refused it; see Diagnostics.",
+            "Touch needs Wireless debugging (Wi-Fi on). Tiles are view-only until connected.",
+            "No Play Store or Play Services inside. Split APKs may fail to install; use a single-file APK.",
+            "CPU % covers this app, the engine and all sessions, not the whole phone.",
+            "Many games ban multi-boxing or mirrored input. Use Low quality with many sessions."
+        )
+        for (l in limits) c3.addView(Ui.text(this, "- $l", 13f, Ui.MUTED))
+        col.addView(c3, cardParams())
+
+        val sv = ScrollView(this)
+        sv.addView(col)
+        return sv
+    }
+} no
