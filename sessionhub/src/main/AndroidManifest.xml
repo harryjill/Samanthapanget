@@ -2,10 +2,15 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Needed so games in the clones can reach the network (clones share this app's permissions).
+    <!-- Needed so apps inside the sessions can reach the network (clones share this app's permissions).
          To block the network again, replace the line below with:
          <uses-permission android:name="android.permission.INTERNET" tools:node="remove" /> -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Pairing notification with the code field -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Find the Wireless debugging service on this phone (mDNS) -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <application
         android:name=".SessionHubApp"
@@ -21,5 +26,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".HomeActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:resizeableActivity="true"
+            android:taskAffinity=""
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|uiMode"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+        <receiver
+            android:name=".PairReceiver"
+            android:exported="false" />
     </application>
 </manifest>
