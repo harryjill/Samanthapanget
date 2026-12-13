@@ -155,7 +155,8 @@ class SessionManager(private val app: Context) {
                 notifyChange()
                 autoOpen(s)
             } catch (t: Throwable) {
-                fail(s, "start failed: $t")
+                Log.e("SessionHub", "start stack", t)
+                fail(s, "start failed: ${why(t)}")
             }
         }
     }
@@ -207,7 +208,7 @@ class SessionManager(private val app: Context) {
             app.startActivity(i, o.toBundle())
         } catch (t: Throwable) {
             Log.e("SessionHub", "home launch stack", t)
-            fail(s, "home screen launch failed: $t")
+            fail(s, "home screen launch failed: ${why(t)}")
         }
     }
 
@@ -394,6 +395,22 @@ class SessionManager(private val app: Context) {
         } finally {
             img.close()
         }
+    }
+
+    /** Prints the whole cause chain, because the engine wraps the real error in "Oops!". */
+    private fun why(t: Throwable): String {
+        val sb = StringBuilder()
+        var c: Throwable? = t
+        var n = 0
+        while (c != null && n < 6) {
+            sb.append(c.javaClass.simpleName).append(": ").append(c.message)
+            val top = c.stackTrace.firstOrNull()
+            if (top != null) sb.append(" @").append(top.className.substringAfterLast('.')).append('.').append(top.methodName)
+            sb.append(" <- ")
+            c = c.cause
+            n++
+        }
+        return sb.toString()
     }
 
     private fun fail(s: Session, msg: String) {
