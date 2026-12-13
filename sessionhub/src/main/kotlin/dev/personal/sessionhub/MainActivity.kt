@@ -52,6 +52,7 @@ class MainActivity : Activity() {
     private var statusLine: TextView? = null
     private var connectStatus: TextView? = null
     private var syncBanner: TextView? = null
+    private var connBar: TextView? = null
     private var fullIndex = -1
     private var fullToggle: Button? = null
     private var pendingInstall = -1
@@ -69,6 +70,12 @@ class MainActivity : Activity() {
         column.orientation = LinearLayout.VERTICAL
         content = FrameLayout(this)
         column.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        val cb = Ui.text(this, "", 13f, Ui.MUTED, true)
+        cb.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8))
+        cb.setBackgroundColor(Ui.SURFACE2)
+        cb.setOnClickListener { show(0) }
+        connBar = cb
+        column.addView(cb, LinearLayout.LayoutParams(MATCH, WRAP))
         column.addView(buildNav(), LinearLayout.LayoutParams(MATCH, WRAP))
         overlay = FrameLayout(this)
         overlay.setBackgroundColor(Color.BLACK)
@@ -85,6 +92,7 @@ class MainActivity : Activity() {
         applyAwake()
         mgr.onChange = { refreshAll() }
         ui.post(tick)
+        updateConnBar()
     }
 
     override fun onPause() {
@@ -120,8 +128,27 @@ class MainActivity : Activity() {
                 "${mgr.count} sessions, ${mgr.running()} running - ${st.cores} CPU cores, CPU $cpu% - $ups updates/s"
             connectStatus?.text = "Status: ${AdbHub.state.name.lowercase()} - ${AdbHub.message}"
             syncBanner?.text = syncText()
+            updateConnBar()
             refreshAll()
             ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun updateConnBar() {
+        val b = connBar ?: return
+        when (AdbHub.state) {
+            AdbState.CONNECTED -> {
+                b.text = "\u25CF Connected - controls ready"
+                b.setTextColor(Ui.OK)
+            }
+            AdbState.CONNECTING, AdbState.PAIRING -> {
+                b.text = "\u25CF ${AdbHub.state.name.lowercase().replaceFirstChar { it.uppercase() }}... ${AdbHub.message}"
+                b.setTextColor(Ui.ACCENT)
+            }
+            else -> {
+                b.text = "\u25CF Not connected - tap to open Connect controls"
+                b.setTextColor(Ui.BAD)
+            }
         }
     }
 
