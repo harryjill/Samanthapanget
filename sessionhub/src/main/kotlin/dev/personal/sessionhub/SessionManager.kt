@@ -124,6 +124,8 @@ class SessionManager(private val app: Context) {
         for (s in sessions) setPreset(s, p)
     }
 
+    // @JvmName avoids a JVM clash with the property setter setCount(int) of "var count".
+    @JvmName("applyCount")
     fun setCount(v: Int) {
         val n = v.coerceIn(1, 8)
         count = n
