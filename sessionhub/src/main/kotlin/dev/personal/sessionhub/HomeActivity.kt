@@ -35,12 +35,18 @@ class HomeActivity : Activity() {
         refresh()
     }
 
-    private fun row(label: String, onClick: () -> Unit) {
+    private fun row(label: String, onClick: () -> Unit, onLong: (() -> Unit)? = null) {
         val t = Ui.text(this, label, 13f, Ui.TEXT)
         t.background = Ui.round(this, Ui.SURFACE, 10)
         val pad = Ui.dp(this, 10)
         t.setPadding(pad, pad, pad, pad)
         t.setOnClickListener { onClick() }
+        if (onLong != null) {
+            t.setOnLongClickListener {
+                onLong()
+                true
+            }
+        }
         val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         lp.topMargin = Ui.dp(this, 6)
         list.addView(t, lp)
@@ -52,18 +58,27 @@ class HomeActivity : Activity() {
             val apps = SessionHubApp.manager.installedIn(s)
             runOnUiThread {
                 list.removeAllViews()
-                row("Refresh") { refresh() }
+                row("Refresh", { refresh() })
                 if (apps.isEmpty()) {
                     list.addView(
                         Ui.text(
                             this,
-                            "No apps yet. In SessionHub open the 3-dot menu > Apps / home screen > Install APK file (a browser first, then your game).",
+                            "No apps yet. In SessionHub open the 3-dot menu > Apps / home screen > Install APK file (a browser first, then your game). Long-press an app to delete it.",
                             12f, Ui.MUTED
                         )
                     )
                 }
                 for (a in apps) {
-                    row("${a.first}\n${a.second}") { SessionHubApp.manager.launchApp(s, a.second) }
+                    row("${a.first}\n${a.second}", { SessionHubApp.manager.launchApp(s, a.second) }, {
+                        android.app.AlertDialog.Builder(this, android.app.AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                            .setTitle("Delete ${a.first}?")
+                            .setMessage("Aalisin sa device na ito lang, pati ang data nito.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                SessionHubApp.manager.uninstallApp(s, a.second) { refresh() }
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    })
                 }
             }
         }.start()
