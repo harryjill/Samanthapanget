@@ -18,12 +18,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -62,12 +65,18 @@ class MainActivity : Activity() {
     private var zTx = 0f
     private var zTy = 0f
     private var pendingInstall = -1
+    private var boxPct = 60
+    private var liveOn = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         mgr = SessionHubApp.manager
         window.statusBarColor = Ui.BG
         window.navigationBarColor = Ui.BG
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val ui0 = getSharedPreferences("sessionhub_ui", Context.MODE_PRIVATE)
+        boxPct = ui0.getInt("box_pct", 60)
+        liveOn = ui0.getBoolean("live_type", true)
         loadHostApps()
 
         val stack = FrameLayout(this)
@@ -106,6 +115,14 @@ class MainActivity : Activity() {
         super.onPause()
         ui.removeCallbacks(tick)
         mgr.onChange = null
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (fullIndex >= 0) {
+            val i = fullIndex
+            ui.post { openFull(i) }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -880,14 +897,175 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun saveBox() {
+        getSharedPreferences("sessionhub_ui", Context.MODE_PRIVATE).edit()
+            .putInt("box_pct", boxPct)
+            .putBoolean("live_type", liveOn)
+            .apply()
+    }
+
+    private fun sendKeyAll(s: Session, code: Int, times: Int = 1) {
+        if (AdbHub.state != AdbState.CONNECTED) {
+            toast("Controls not connected. Dashboard > Connect controls.")
+            return
+        }
+        for (t in targetsFor(s)) {
+            if (t.displayId < 0) continue
+            for (i in 0 until times) AdbHub.key(t.displayId, code)
+        }
+    }
+
+    /** Nagta-type ng teksto sa naka-focus na field ng device (hindi nilo-log ang laman, haba lang). */
+    private fun sendText(s: Session, txt: String) {
+        if (txt.isEmpty()) return
+        if (AdbHub.state != AdbState.CONNECTED) {
+            toast("Controls not connected. Dashboard > Connect controls.")
+            return
+        }
+        var skipped = 0
+        for (c in txt) {
+            if (c != '\n' && c != '\t' && (c.code < 32 || c.code > 126)) skipped++
+        }
+        for (t in targetsFor(s)) {
+            if (t.displayId >= 0) AdbHub.typeText(t.displayId, txt)
+        }
+        android.util.Log.i("SessionHub", "text: sent ${txt.length} chars to session ${s.index + 1} (skipped $skipped non-ASCII)")
+        if (skipped > 0) toast("$skipped character(s) (emoji/accents) cannot be typed and were skipped.")
+    }
+
+    private fun pasteToDevice(s: Session) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val txt = try {
+            cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+        } catch (t: Throwable) {
+            null
+        }
+        if (txt.isNullOrEmpty()) {
+            toast("Clipboard is empty. Copy some text first.")
+            return
+        }
+        sendText(s, txt)
+    }
+
+    private fun typingPanel(s: Session): LinearLayout {
+        val panel = LinearLayout(this)
+        panel.orientation = LinearLayout.VERTICAL
+        panel.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4))
+
+        val et = EditText(this)
+        et.hint = "Type here (tap a field in the device first)"
+        et.setHintTextColor(Ui.MUTED)
+        et.setTextColor(Ui.TEXT)
+        et.textSize = 14f
+        et.setSingleLine(true)
+        et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        et.imeOptions = EditorInfo.IME_ACTION_SEND
+        et.background = Ui.round(this, Ui.SURFACE2, 10)
+        et.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8))
+        panel.addView(et, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        var muted = false
+
+        fun sendBox() {
+            val t = et.text.toString()
+            if (t.isNotEmpty()) {
+                sendText(s, t)
+                muted = true
+                et.setText("")
+                muted = false
+            }
+        }
+
+        et.addTextChangedListener(object : TextWatcher {
+            private var before = ""
+
+            override fun beforeTextChanged(c: CharSequence?, st: Int, cnt: Int, aft: Int) {
+                before = c?.toString() ?: ""
+            }
+
+            override fun onTextChanged(c: CharSequence?, st: Int, bef: Int, cnt: Int) {
+            }
+
+            override fun afterTextChanged(e: Editable?) {
+                if (muted || !liveOn) return
+                val now = e?.toString() ?: ""
+                var p = 0
+                while (p < before.length && p < now.length && before[p] == now[p]) p++
+                val removed = before.length - p
+                val added = now.substring(p)
+                if (removed > 0) sendKeyAll(s, 67, removed.coerceAtMost(60))
+                if (added.isNotEmpty()) sendText(s, added)
+            }
+        })
+
+        et.setOnEditorActionListener { _, _, _ ->
+            if (liveOn) sendKeyAll(s, 66) else sendBox()
+            true
+        }
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(0, Ui.dp(this, 4), 0, 0)
+
+        val live = Switch(this)
+        live.text = "Live"
+        live.setTextColor(Ui.TEXT)
+        live.isChecked = liveOn
+        live.setOnCheckedChangeListener { _, on ->
+            liveOn = on
+            saveBox()
+            muted = true
+            et.setText("")
+            muted = false
+        }
+        row.addView(live, rowParams(1.3f))
+        row.addView(Ui.button(this, "Paste") { pasteToDevice(s) }, rowParams(1.2f))
+        row.addView(Ui.button(this, "Send") {
+            if (liveOn) toast("Live is ON: letters are sent as you type. Turn Live off to use Send.")
+            else sendBox()
+        }, rowParams(1f))
+        row.addView(Ui.button(this, "Enter") { sendKeyAll(s, 66) }, rowParams(1f))
+        row.addView(Ui.button(this, "Del") { sendKeyAll(s, 67) }, rowParams(1f))
+        panel.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
+        return panel
+    }
+
     private fun openFull(index: Int) {
         val s = mgr.sessions[index]
         fullIndex = index
         overlay.removeAllViews()
 
+        val dm = resources.displayMetrics
+        val pct = boxPct.coerceIn(35, 100)
+        val isFull = pct >= 100
+        overlay.setBackgroundColor(if (isFull) Color.BLACK else 0xE6000000.toInt())
+        overlay.setOnClickListener {
+            if (boxPct < 100) closeFull()
+        }
+
+        val pr = mgr.preset(index)
+        val fw = s.frame?.width ?: (if (s.landscape) pr.h else pr.w)
+        val fh = s.frame?.height ?: (if (s.landscape) pr.w else pr.h)
+        var imgW = dm.widthPixels * pct / 100
+        var imgH = imgW * fh / fw
+        val maxImgH = (dm.heightPixels - Ui.dp(this, 360)).coerceAtLeast(Ui.dp(this, 160))
+        if (imgH > maxImgH) {
+            imgH = maxImgH
+            imgW = imgH * fw / fh
+        }
+        val minBox = Ui.dp(this, 330)
+        val maxBox = dm.widthPixels - Ui.dp(this, 12)
+        val boxW = if (isFull) MATCH else maxOf(minBox, imgW).coerceAtMost(maxBox)
+        if (!isFull && imgW > boxW) {
+            imgW = boxW
+            imgH = imgW * fh / fw
+        }
+
         val col = LinearLayout(this)
         col.orientation = LinearLayout.VERTICAL
-        col.setBackgroundColor(Color.BLACK)
+        col.isClickable = true
+        if (isFull) col.setBackgroundColor(Color.BLACK) else col.background = Ui.round(this, Ui.SURFACE, 18)
 
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
@@ -897,15 +1075,38 @@ class MainActivity : Activity() {
         top.addView(Ui.button(this, "< Dashboard") {
             closeFull()
             show(0)
-        }, rowParams(1f))
+        }, rowParams(1.5f))
         top.addView(Ui.button(this, "Apps") { showHome(s) }, rowParams(1f))
         val toggle = Ui.button(this, "Start", true) {
             if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
         }
         fullToggle = toggle
         top.addView(toggle, rowParams(1f))
-        top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams(1f))
+        top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams(1.2f))
         col.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val sizes = LinearLayout(this)
+        sizes.orientation = LinearLayout.HORIZONTAL
+        sizes.gravity = Gravity.CENTER_VERTICAL
+        sizes.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 2))
+        val choices = listOf("S" to 45, "M" to 60, "L" to 80, "Full" to 100)
+        for (c in choices) {
+            sizes.addView(Ui.button(this, c.first, pct == c.second) {
+                boxPct = c.second
+                saveBox()
+                openFull(index)
+            }, rowParams(1f))
+        }
+        sizes.addView(Ui.button(this, if (s.landscape) "Portrait" else "Landscape") {
+            mgr.rotate(s)
+            if (s.landscape && boxPct < 80) boxPct = 80
+            if (!s.landscape && boxPct > 60) boxPct = 60
+            saveBox()
+            ui.postDelayed({
+                if (fullIndex == index) openFull(index)
+            }, 700L)
+        }, rowParams(2.2f))
+        col.addView(sizes, LinearLayout.LayoutParams(MATCH, WRAP))
 
         zScale = 1f
         zTx = 0f
@@ -913,7 +1114,7 @@ class MainActivity : Activity() {
         val zrow = LinearLayout(this)
         zrow.orientation = LinearLayout.HORIZONTAL
         zrow.gravity = Gravity.CENTER_VERTICAL
-        zrow.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4))
+        zrow.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 4))
         zrow.addView(Ui.button(this, "Zoom -") { zoomBy(1f / 1.5f) }, rowParams(1f))
         val label = Ui.text(this, "Device ${index + 1} - ${mgr.preset(index).label} - 1.0x", 13f, Ui.MUTED, true)
         label.gravity = Gravity.CENTER
@@ -933,7 +1134,15 @@ class MainActivity : Activity() {
         image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyZoom() }
         image.post { applyZoom() }
         s.fullView = image
-        col.addView(image, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        if (isFull) {
+            col.addView(image, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        } else {
+            val ilp = LinearLayout.LayoutParams(imgW, imgH)
+            ilp.gravity = Gravity.CENTER_HORIZONTAL
+            col.addView(image, ilp)
+        }
+
+        col.addView(typingPanel(s), LinearLayout.LayoutParams(MATCH, WRAP))
 
         val bottom = LinearLayout(this)
         bottom.orientation = LinearLayout.HORIZONTAL
@@ -948,7 +1157,14 @@ class MainActivity : Activity() {
         bottom.addView(Ui.button(this, "Vol +") { volume(true) }, rowParams(1f))
         col.addView(bottom, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        overlay.addView(col, FrameLayout.LayoutParams(MATCH, MATCH))
+        val clp = if (isFull) {
+            FrameLayout.LayoutParams(MATCH, MATCH)
+        } else {
+            val l = FrameLayout.LayoutParams(boxW, WRAP, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+            l.topMargin = Ui.dp(this, 8)
+            l
+        }
+        overlay.addView(col, clp)
         overlay.visibility = View.VISIBLE
         refreshAll()
     }
