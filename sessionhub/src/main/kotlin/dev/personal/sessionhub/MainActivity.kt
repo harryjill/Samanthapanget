@@ -670,7 +670,25 @@ class MainActivity : Activity() {
                         toast("Adding...")
                         mgr.cloneApp(s, pkg) { toast(it) }
                     }
-                    else -> mgr.launchApp(s, apps[which - 2].second)
+                    else -> {
+                        val a = apps[which - 2]
+                        AlertDialog.Builder(this, DARK)
+                            .setTitle(a.first)
+                            .setMessage(a.second)
+                            .setPositiveButton("Open") { _, _ -> mgr.launchApp(s, a.second) }
+                            .setNegativeButton("Delete") { _, _ ->
+                                AlertDialog.Builder(this, DARK)
+                                    .setTitle("Delete ${a.first}?")
+                                    .setMessage("Aalisin sa Device ${s.index + 1} lang, pati ang data nito sa loob. Hindi apektado ang app sa host phone.")
+                                    .setPositiveButton("Delete") { _, _ ->
+                                        mgr.uninstallApp(s, a.second) { toast(it) }
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                            .setNeutralButton("Cancel", null)
+                            .show()
+                    }
                 }
             }
             .setNegativeButton("Close", null)
