@@ -63,6 +63,7 @@ class Session(val index: Int) {
     var reader: ImageReader? = null
     var scratch: Bitmap? = null
     val launched = LinkedHashSet<String>()
+    val recoverTimes = ArrayList<Long>()
 }
 
 class SessionManager(private val app: Context) {
@@ -80,6 +81,13 @@ class SessionManager(private val app: Context) {
     private var lastTicks = 0L
     private var lastTime = 0L
     private var lastFrames = 0
+
+    // Auto recovery state
+    @Volatile private var lastStopAt = 0L
+    @Volatile private var liveClones = 0
+    private var lastClonePids: Set<Int> = emptySet()
+    private val pendingGone = HashSet<Int>()
+    private var recoveryPending = false
 
     init {
         app.cacheDir.listFiles()?.forEach {
@@ -112,6 +120,13 @@ class SessionManager(private val app: Context) {
         get() = prefs.getBoolean("touch_sync", false)
         set(v) {
             prefs.edit().putBoolean("touch_sync", v).apply()
+        }
+
+    /** Relaunch the apps of a session when their clone process was killed (not when the user stopped it). */
+    var autoRecover: Boolean
+        get() = prefs.getBoolean("auto_recover", true)
+        set(v) {
+            prefs.edit().putBoolean("auto_recover", v).apply()
         }
 
     var fps: Int
@@ -182,6 +197,7 @@ class SessionManager(private val app: Context) {
     }
 
     fun stop(s: Session) {
+        lastStopAt = SystemClock.elapsedRealtime()
         val pkgs = LinkedHashSet<String>(s.launched)
         target?.let { pkgs.add(it) }
         for (p in pkgs) {
@@ -640,6 +656,9 @@ class SessionManager(private val app: Context) {
                             "avail=${mi.availMem / 1048576}M low=${mi.lowMemory} thr=${mi.threshold / 1048576}M " +
                             "procs=${mine.size} pss=${pssKb / 1024}M [${parts.joinToString(" ")}] running=${running()}"
                     )
+                    checkRecovery(
+                        mine.filter { Regex(":p\\d+$").containsMatchIn(it.processName) }.map { it.pid }.toSet()
+                    )
                     prefs.edit().putLong("last_beat", System.currentTimeMillis()).apply()
                 } catch (e: Throwable) {
                     Log.w("SessionHubHB", "hb failed: $e")
@@ -647,6 +666,74 @@ class SessionManager(private val app: Context) {
                 h.postDelayed(this, 5000L)
             }
         })
+    }
+
+    /** Runs on the heartbeat thread: notice that a clone process (:pN) disappeared. */
+    private fun checkRecovery(now: Set<Int>) {
+        val gone = lastClonePids - now
+        lastClonePids = now
+        liveClones = now.size
+        if (gone.isEmpty() || !autoRecover) return
+        if (SystemClock.elapsedRealtime() - lastStopAt < 15000L) return
+        Log.i("SessionHub", "recovery: clone process gone pids=$gone, live=${now.size}")
+        main.post {
+            pendingGone.addAll(gone)
+            scheduleRecovery()
+        }
+    }
+
+    private fun scheduleRecovery() {
+        if (recoveryPending) return
+        recoveryPending = true
+        main.postDelayed({
+            recoveryPending = false
+            val gonePids = HashSet<Int>(pendingGone)
+            pendingGone.clear()
+            val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val infos = try {
+                am.getHistoricalProcessExitReasons(app.packageName, 0, 10).filter { it.pid in gonePids }
+            } catch (t: Throwable) {
+                emptyList()
+            }
+            val normal = setOf(
+                ApplicationExitInfo.REASON_EXIT_SELF,
+                ApplicationExitInfo.REASON_USER_REQUESTED,
+                ApplicationExitInfo.REASON_USER_STOPPED
+            )
+            val abnormal = infos.isEmpty() || infos.any { it.reason !in normal }
+            if (!abnormal) {
+                Log.i("SessionHub", "recovery: process ended normally, nothing to do")
+                return@postDelayed
+            }
+            val expected = sessions.filter { it.state == State.RUNNING }.sumOf { it.launched.size }
+            if (expected == 0 || liveClones >= expected) {
+                Log.i("SessionHub", "recovery: live=$liveClones expected=$expected, nothing to relaunch")
+                return@postDelayed
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            var delay = 0L
+            for (s in sessions) {
+                if (s.state != State.RUNNING || s.launched.isEmpty() || s.display == null) continue
+                s.recoverTimes.removeAll { t0 - it > 600000L }
+                if (s.recoverTimes.size >= 3) {
+                    Log.w("SessionHub", "session ${s.index + 1}: auto recovery gave up (3 tries in 10 min)")
+                    s.error = "Auto recovery stopped after 3 tries in 10 minutes"
+                    continue
+                }
+                s.recoverTimes.add(t0)
+                for (pkg in ArrayList(s.launched)) {
+                    val d = delay
+                    main.postDelayed({
+                        if (s.state == State.RUNNING) {
+                            Log.i("SessionHub", "session ${s.index + 1}: auto recovery relaunch $pkg (try ${s.recoverTimes.size})")
+                            launchApp(s, pkg)
+                        }
+                    }, d)
+                    delay += 2500L
+                }
+            }
+            notifyChange()
+        }, 8000L)
     }
 
     private fun reasonName(r: Int): String = when (r) {
