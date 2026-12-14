@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
@@ -55,6 +56,11 @@ class MainActivity : Activity() {
     private var connBar: TextView? = null
     private var fullIndex = -1
     private var fullToggle: Button? = null
+    private var fullImage: ImageView? = null
+    private var fullZoomText: TextView? = null
+    private var zScale = 1f
+    private var zTx = 0f
+    private var zTy = 0f
     private var pendingInstall = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -158,6 +164,13 @@ class MainActivity : Activity() {
         val i = fullIndex
         if (i >= 0) {
             fullToggle?.text = if (mgr.sessions[i].state == State.STOPPED) "Start" else "Stop"
+            val img = fullImage
+            val fr = mgr.sessions[i].frame
+            if (img != null && img.tag !== fr) {
+                img.tag = fr
+                img.setImageBitmap(fr)
+                applyZoom()
+            }
         }
     }
 
@@ -333,7 +346,7 @@ class MainActivity : Activity() {
 
     private fun dashboardView(): View {
         val col = pageColumn()
-        col.addView(Ui.text(this, "SessionHub", 24f, Ui.TEXT, true))
+        col.addView(Ui.text(this, "Samantha vargas", 24f, Ui.TEXT, true))
         col.addView(Ui.text(this, "Sessions that act like small phones: own screen, own home screen, own apps.", 13f, Ui.MUTED))
 
         val c1 = Ui.card(this)
@@ -742,6 +755,131 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- zoom (full view lang; isang daliri = tap/swipe, dalawang daliri = zoom at galaw) ----------
+
+    private fun zoomMatrix(v: View, f: Bitmap): Matrix {
+        val base = minOf(v.width.toFloat() / f.width, v.height.toFloat() / f.height)
+        val ox = (v.width - f.width * base) / 2f
+        val oy = (v.height - f.height * base) / 2f
+        val m = Matrix()
+        m.setScale(base, base)
+        m.postTranslate(ox, oy)
+        m.postScale(zScale, zScale, v.width / 2f, v.height / 2f)
+        m.postTranslate(zTx, zTy)
+        return m
+    }
+
+    private fun applyZoom() {
+        val v = fullImage ?: return
+        val f = mgr.sessions.getOrNull(fullIndex)?.frame ?: return
+        if (v.width <= 0 || v.height <= 0 || f.width <= 0 || f.height <= 0) return
+        zScale = zScale.coerceIn(1f, 5f)
+        val base = minOf(v.width.toFloat() / f.width, v.height.toFloat() / f.height)
+        val w = f.width * base * zScale
+        val h = f.height * base * zScale
+        val maxX = maxOf(0f, (w - v.width) / 2f)
+        val maxY = maxOf(0f, (h - v.height) / 2f)
+        zTx = zTx.coerceIn(-maxX, maxX)
+        zTy = zTy.coerceIn(-maxY, maxY)
+        v.imageMatrix = zoomMatrix(v, f)
+        v.invalidate()
+        fullZoomText?.text = "Device ${fullIndex + 1} - ${mgr.preset(fullIndex).label} - ${"%.1f".format(zScale)}x"
+    }
+
+    private fun zoomBy(k: Float) {
+        val ns = (zScale * k).coerceIn(1f, 5f)
+        val r = ns / zScale
+        zTx *= r
+        zTy *= r
+        zScale = ns
+        applyZoom()
+    }
+
+    private fun zoomReset() {
+        zScale = 1f
+        zTx = 0f
+        zTy = 0f
+        applyZoom()
+    }
+
+    private fun toFractionZoom(v: View, f: Bitmap, x: Float, y: Float): Pair<Float, Float>? {
+        if (v.width <= 0 || v.height <= 0) return null
+        val inv = Matrix()
+        if (!zoomMatrix(v, f).invert(inv)) return null
+        val pts = floatArrayOf(x, y)
+        inv.mapPoints(pts)
+        val px = pts[0]
+        val py = pts[1]
+        if (px < 0f || py < 0f || px > f.width || py > f.height) return null
+        return Pair(px / f.width, py / f.height)
+    }
+
+    private fun attachFullTouch(image: ImageView, s: Session) {
+        var downX = 0f
+        var downY = 0f
+        var downT = 0L
+        var multi = false
+        var lastDist = 0f
+        var lastMx = 0f
+        var lastMy = 0f
+        image.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    downT = ev.eventTime
+                    multi = false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (ev.pointerCount >= 2) {
+                        multi = true
+                        lastDist = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1))
+                        lastMx = (ev.getX(0) + ev.getX(1)) / 2f
+                        lastMy = (ev.getY(0) + ev.getY(1)) / 2f
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (multi && ev.pointerCount >= 2) {
+                        val d = hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1))
+                        val mx = (ev.getX(0) + ev.getX(1)) / 2f
+                        val my = (ev.getY(0) + ev.getY(1)) / 2f
+                        if (lastDist > 10f) {
+                            val ns = (zScale * d / lastDist).coerceIn(1f, 5f)
+                            val k = ns / zScale
+                            val cx = v.width / 2f
+                            val cy = v.height / 2f
+                            zTx = mx - cx - (lastMx - cx - zTx) * k
+                            zTy = my - cy - (lastMy - cy - zTy) * k
+                            zScale = ns
+                            applyZoom()
+                        }
+                        lastDist = d
+                        lastMx = mx
+                        lastMy = my
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    lastDist = 0f
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!multi) {
+                        val f = s.frame
+                        if (f != null) {
+                            val a = toFractionZoom(v, f, downX, downY)
+                            val b = toFractionZoom(v, f, ev.x, ev.y)
+                            if (a != null && b != null) dispatchTouch(s, a, b, ev.eventTime - downT)
+                        }
+                    }
+                    multi = false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    multi = false
+                }
+            }
+            true
+        }
+    }
+
     private fun openFull(index: Int) {
         val s = mgr.sessions[index]
         fullIndex = index
@@ -769,16 +907,31 @@ class MainActivity : Activity() {
         top.addView(Ui.button(this, "Restart") { mgr.restart(s) }, rowParams(1f))
         col.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        val label = Ui.text(this, "Device ${index + 1} - ${mgr.preset(index).label}", 13f, Ui.MUTED, true)
+        zScale = 1f
+        zTx = 0f
+        zTy = 0f
+        val zrow = LinearLayout(this)
+        zrow.orientation = LinearLayout.HORIZONTAL
+        zrow.gravity = Gravity.CENTER_VERTICAL
+        zrow.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4))
+        zrow.addView(Ui.button(this, "Zoom -") { zoomBy(1f / 1.5f) }, rowParams(1f))
+        val label = Ui.text(this, "Device ${index + 1} - ${mgr.preset(index).label} - 1.0x", 13f, Ui.MUTED, true)
         label.gravity = Gravity.CENTER
-        label.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4))
-        col.addView(label, LinearLayout.LayoutParams(MATCH, WRAP))
+        fullZoomText = label
+        zrow.addView(label, rowParams(2f))
+        zrow.addView(Ui.button(this, "1x") { zoomReset() }, rowParams(1f))
+        zrow.addView(Ui.button(this, "Zoom +") { zoomBy(1.5f) }, rowParams(1f))
+        col.addView(zrow, LinearLayout.LayoutParams(MATCH, WRAP))
 
         val image = ImageView(this)
-        image.scaleType = ImageView.ScaleType.FIT_CENTER
+        image.scaleType = ImageView.ScaleType.MATRIX
         image.setBackgroundColor(Color.BLACK)
         image.setImageBitmap(s.frame)
-        attachTouch(image, s)
+        image.tag = s.frame
+        attachFullTouch(image, s)
+        fullImage = image
+        image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyZoom() }
+        image.post { applyZoom() }
         s.fullView = image
         col.addView(image, LinearLayout.LayoutParams(MATCH, 0, 1f))
 
@@ -804,6 +957,8 @@ class MainActivity : Activity() {
         mgr.sessions.getOrNull(fullIndex)?.fullView = null
         fullIndex = -1
         fullToggle = null
+        fullImage = null
+        fullZoomText = null
         overlay.removeAllViews()
         overlay.visibility = View.GONE
         refreshAll()
