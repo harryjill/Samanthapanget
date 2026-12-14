@@ -476,16 +476,24 @@ class SessionManager(private val app: Context) {
     }
 
     fun readLog(): String = try {
-        val p = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "1500"))
-        val keys = listOf(
-            "SessionHub", "BlackBox", "AndroidRuntime", "FATAL",
-            "ActivityTaskManager", "ActivityManager"
-        )
-        p.inputStream.bufferedReader().readLines()
-            .filter { l -> keys.any { l.contains(it) } }
-            .takeLast(60)
+        val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "30000")
+            .redirectErrorStream(true).start()
+        val mine = "dev.personal.sessionhub"
+        val lines = p.inputStream.bufferedReader().readLines()
+        p.destroy()
+        lines
+            .filter { l ->
+                l.contains("SessionHub") ||
+                    l.contains("AndroidRuntime") ||
+                    l.contains("FATAL") ||
+                    l.contains("BlackBox") ||
+                    ((l.contains("ActivityManager") || l.contains("ActivityTaskManager") ||
+                        l.contains("lowmemorykiller") || l.contains("am_kill") ||
+                        l.contains("am_proc_died")) && l.contains(mine))
+            }
+            .takeLast(150)
             .joinToString("\n")
-            .takeLast(6000)
+            .takeLast(14000)
             .ifEmpty { "(no matching log lines)" }
     } catch (t: Throwable) {
         "logcat failed: $t"
