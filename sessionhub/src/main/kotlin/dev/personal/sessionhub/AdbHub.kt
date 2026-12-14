@@ -448,6 +448,54 @@ object AdbHub {
 
     fun key(display: Int, code: Int) = input("input -d $display keyevent $code")
 
+    private fun isSafeChar(c: Char): Boolean =
+        c.isDigit() || (c in 'a'..'z') || (c in 'A'..'Z') || ".,:_/@+=~-".indexOf(c) >= 0
+
+    /**
+     * Nagta-type ng teksto sa naka-focus na field ng display (`input text`). ASCII lang.
+     * Newline = Enter, tab = Tab, ang ibang char na hindi ASCII ay nilalaktawan.
+     * Hindi nilo-log ang laman ng teksto.
+     */
+    fun typeText(display: Int, text: String) {
+        val sb = StringBuilder()
+        for (ch in text) {
+            when {
+                ch == '\n' -> {
+                    sendChunk(display, sb.toString())
+                    sb.setLength(0)
+                    key(display, 66)
+                }
+                ch == '\t' -> {
+                    sendChunk(display, sb.toString())
+                    sb.setLength(0)
+                    key(display, 61)
+                }
+                ch.code in 32..126 -> {
+                    sb.append(ch)
+                    if (sb.length >= 40) {
+                        sendChunk(display, sb.toString())
+                        sb.setLength(0)
+                    }
+                }
+                else -> {
+                }
+            }
+        }
+        sendChunk(display, sb.toString())
+    }
+
+    private fun sendChunk(display: Int, s: String) {
+        if (s.isEmpty()) return
+        val body = s.replace(" ", "%s")
+        val plain = s.all { it == ' ' || isSafeChar(it) }
+        val cmd = if (plain) {
+            "input -d $display text $body"
+        } else {
+            "input -d $display text '" + body.replace("'", "'\\''") + "'"
+        }
+        input(cmd)
+    }
+
     /** Blocking. Call from a background thread. Returns the shell output, or null if not connected. */
     fun execBlocking(cmd: String): String? {
         if (state != AdbState.CONNECTED) return null
