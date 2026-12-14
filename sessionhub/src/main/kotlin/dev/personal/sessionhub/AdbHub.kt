@@ -124,6 +124,8 @@ object AdbHub {
     @Volatile var state: AdbState = AdbState.DISCONNECTED
     @Volatile var message: String = "Not connected"
     @Volatile private var pairPort: Int = -1
+    /** True kapag root (su) ang ginagamit sa halip na Wireless debugging. */
+    @Volatile var rootMode: Boolean = false
     private var stopPairDiscovery: (() -> Unit)? = null
     private var instance: SessionAdb? = null
     @Volatile private var appCtx: Context? = null
@@ -295,7 +297,13 @@ object AdbHub {
         val m = instance
         appCtx = app
         Log.i("SessionHub", "adb: refresh called, state=$state, helper=${Helper.alive}, pid=${android.os.Process.myPid()}")
-        if (state == AdbState.CONNECTED && Helper.alive) return
+        if (state == AdbState.CONNECTED && (Helper.alive || rootMode)) return
+        if (state == AdbState.DISCONNECTED &&
+            app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE).getBoolean("root_mode", false)
+        ) {
+            connectRoot(app)
+            return
+        }
         if (state == AdbState.CONNECTED) {
             val alive = try {
                 m != null && m.isConnected()
@@ -321,6 +329,67 @@ object AdbHub {
                 }
             }.start()
         }
+    }
+
+    /** Runs one command as root (`su -c`). Throws if su is missing or the command times out. */
+    private fun runRoot(cmd: String, timeoutMs: Long = 8000L): String {
+        val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+        val sb = StringBuilder()
+        val reader = Thread {
+            try {
+                p.inputStream.bufferedReader().use { r ->
+                    val buf = CharArray(1024)
+                    while (true) {
+                        val n = r.read(buf)
+                        if (n < 0) break
+                        sb.append(buf, 0, n)
+                    }
+                }
+            } catch (t: Throwable) {
+            }
+        }
+        reader.start()
+        if (!p.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+            p.destroyForcibly()
+            throw java.io.IOException("root shell timeout")
+        }
+        reader.join(500)
+        return sb.toString()
+    }
+
+    /** Root mode: para sa device na may root (hal. cloud phone). Walang pairing o Wireless debugging. */
+    fun connectRoot(ctx: Context) {
+        val app = ctx.applicationContext
+        appCtx = app
+        Thread {
+            state = AdbState.CONNECTING
+            message = "Checking root..."
+            Log.i("SessionHub", "root: check start, pid=${android.os.Process.myPid()}")
+            try {
+                val out = runRoot("id", 15000L)
+                if (out.contains("uid=0")) {
+                    rootMode = true
+                    state = AdbState.CONNECTED
+                    message = "Root - controls ready"
+                    app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+                        .edit().putBoolean("root_mode", true).apply()
+                    Log.i("SessionHub", "root: OK")
+                    KeepAliveService.start(app)
+                    val ok = Helper.ensure(app) { c -> runRoot(c) }
+                    Log.i("SessionHub", "root: helper ensure -> $ok")
+                } else {
+                    rootMode = false
+                    state = AdbState.DISCONNECTED
+                    message = "Root denied or not available"
+                    Log.i("SessionHub", "root: not uid 0")
+                }
+            } catch (t: Throwable) {
+                rootMode = false
+                state = AdbState.DISCONNECTED
+                message = "No root: ${t.message}"
+                Log.i("SessionHub", "root: failed: $t")
+            }
+        }.start()
     }
 
     fun connect(ctx: Context, port: Int = -1) {
@@ -427,6 +496,9 @@ object AdbHub {
 
     fun disconnect() {
         Log.i("SessionHub", "adb: disconnect() called")
+        rootMode = false
+        appCtx?.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
+            ?.edit()?.putBoolean("root_mode", false)?.apply()
         try {
             instance?.disconnect()
         } catch (t: Throwable) {
@@ -499,6 +571,19 @@ object AdbHub {
     /** Blocking. Call from a background thread. Returns the shell output, or null if not connected. */
     fun execBlocking(cmd: String): String? {
         if (state != AdbState.CONNECTED) return null
+        if (rootMode) {
+            val a = appCtx
+            if (a != null && Helper.alive) {
+                val r = Helper.call(a, cmd)
+                if (r != null && !r.startsWith("ERR")) return r
+            }
+            return try {
+                runRoot(cmd)
+            } catch (t: Throwable) {
+                Log.i("SessionHub", "root: exec failed: $t")
+                null
+            }
+        }
         val app0 = appCtx
         if (app0 != null && Helper.alive) {
             val r = Helper.call(app0, cmd)
@@ -547,6 +632,21 @@ object AdbHub {
         if (state != AdbState.CONNECTED) return
         val app0 = appCtx
         io.execute {
+            if (rootMode) {
+                if (app0 != null && Helper.alive) {
+                    val r = Helper.call(app0, cmd)
+                    if (r != null && !r.startsWith("ERR")) {
+                        logInputOut("helper", cmd, r)
+                        return@execute
+                    }
+                }
+                try {
+                    logInputOut("root", cmd, runRoot(cmd))
+                } catch (t: Throwable) {
+                    Log.i("SessionHub", "root: input failed: $t")
+                }
+                return@execute
+            }
             if (app0 != null && Helper.alive) {
                 val r = Helper.call(app0, cmd)
                 if (r != null && !r.startsWith("ERR")) {
