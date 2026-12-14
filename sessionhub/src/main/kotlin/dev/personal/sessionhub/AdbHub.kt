@@ -129,6 +129,67 @@ object AdbHub {
     @Volatile private var appCtx: Context? = null
     private val io = Executors.newSingleThreadExecutor()
 
+    // ---------- keepalive probe (idea: panatilihing aktibo ang koneksyon + malaman kung kailan ito namatay) ----------
+
+    private val probeIo = Executors.newSingleThreadExecutor { r ->
+        val t = Thread(r, "SessionHub-probe")
+        t.isDaemon = true
+        t
+    }
+    @Volatile private var probeGen = 0
+
+    /** Sinusubukan ang totoong koneksyon: isang maliit na "echo". Null kapag ok; text ng dahilan kapag hindi. */
+    private fun probeOnce(m: AbsAdbConnectionManager): String? {
+        val f = probeIo.submit<String> { runShell(m, "echo sessionhub-hb") }
+        return try {
+            val out = f.get(5, TimeUnit.SECONDS)
+            if (out.contains("sessionhub-hb")) null else "unexpected reply"
+        } catch (e: java.util.concurrent.TimeoutException) {
+            f.cancel(true)
+            "timeout 5s (walang sagot)"
+        } catch (e: java.util.concurrent.ExecutionException) {
+            "${e.cause}"
+        } catch (e: Throwable) {
+            "$e"
+        }
+    }
+
+    /** Bawat 5s habang CONNECTED. Hindi nagre-reconnect; nag-lo-log lang at inaayos ang state kapag patay na talaga. */
+    private fun startProbe() {
+        val gen = synchronized(this) { ++probeGen }
+        val t = Thread {
+            var n = 0
+            while (probeGen == gen && state == AdbState.CONNECTED) {
+                try {
+                    Thread.sleep(5000L)
+                } catch (e: InterruptedException) {
+                    return@Thread
+                }
+                if (probeGen != gen || state != AdbState.CONNECTED) break
+                val m = instance ?: break
+                val t0 = android.os.SystemClock.elapsedRealtime()
+                val bad = probeOnce(m)
+                val ms = android.os.SystemClock.elapsedRealtime() - t0
+                n++
+                if (bad == null) {
+                    if (n == 1 || n % 6 == 0) {
+                        Log.i("SessionHub", "adb: probe ok ${ms}ms (#$n, pid=${android.os.Process.myPid()})")
+                    }
+                } else {
+                    Log.i("SessionHub", "adb: probe FAILED after ${ms}ms (#$n): $bad, state=$state, pid=${android.os.Process.myPid()}")
+                    if (probeGen == gen && state == AdbState.CONNECTED) {
+                        state = AdbState.DISCONNECTED
+                        message = "Connection lost (probe): $bad"
+                    }
+                    break
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "SessionHub-probe-loop"
+        t.start()
+    }
+
     @Synchronized
     private fun manager(app: Context): SessionAdb {
         appCtx = app
@@ -238,6 +299,7 @@ object AdbHub {
                     prefs.edit().putInt("last_port", port).apply()
                     state = AdbState.CONNECTED
                     Log.i("SessionHub", "adb: connected on port $port")
+                    startProbe()
                     message = "Wireless debugging connected (port $port)"
                     KeepAliveService.start(app)
                     return true
