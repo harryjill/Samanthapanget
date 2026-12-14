@@ -162,15 +162,15 @@ class MainActivity : Activity() {
         val b = connBar ?: return
         when (AdbHub.state) {
             AdbState.CONNECTED -> {
-                b.text = "\u25CF Connected - controls ready"
+                b.text = "● Connected - controls ready"
                 b.setTextColor(Ui.OK)
             }
             AdbState.CONNECTING, AdbState.PAIRING -> {
-                b.text = "\u25CF ${AdbHub.state.name.lowercase().replaceFirstChar { it.uppercase() }}... ${AdbHub.message}"
+                b.text = "● ${AdbHub.state.name.lowercase().replaceFirstChar { it.uppercase() }}... ${AdbHub.message}"
                 b.setTextColor(Ui.ACCENT)
             }
             else -> {
-                b.text = "\u25CF Not connected - tap to open Connect controls"
+                b.text = "● Not connected - tap to open Connect controls"
                 b.setTextColor(Ui.BAD)
             }
         }
@@ -396,6 +396,7 @@ class MainActivity : Activity() {
         ))
         c1.addView(buttonRow(
             Ui.button(this, "Connect with port") { connectPortDialog() },
+            Ui.button(this, "Connect as root") { AdbHub.connectRoot(this) },
             Ui.button(this, "Allow background") { allowBackground() }
         ))
         col.addView(c1, cardParams())
@@ -575,7 +576,7 @@ class MainActivity : Activity() {
             head.orientation = LinearLayout.HORIZONTAL
             head.gravity = Gravity.CENTER_VERTICAL
             head.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
-            val more = Ui.text(ctx, "\u22EE", 22f, Ui.TEXT, true)
+            val more = Ui.text(ctx, "⋮", 22f, Ui.TEXT, true)
             more.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 2))
             more.setOnClickListener { showMenu(more, s) }
             head.addView(more, LinearLayout.LayoutParams(WRAP, WRAP))
