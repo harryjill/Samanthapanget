@@ -154,11 +154,15 @@ object AdbHub {
         }
     }
 
-    /** Bawat 5s habang CONNECTED. Hindi nagre-reconnect; nag-lo-log lang at inaayos ang state kapag patay na talaga. */
+    /**
+     * Bawat 5s habang CONNECTED: ping sa helper (kung buhay) at probe sa adb.
+     * Hindi nagre-reconnect. Kapag patay ang adb pero buhay ang helper, tuloy ang controls.
+     */
     private fun startProbe() {
         val gen = synchronized(this) { ++probeGen }
         val t = Thread {
             var n = 0
+            var adbDead = false
             while (probeGen == gen && state == AdbState.CONNECTED) {
                 try {
                     Thread.sleep(5000L)
@@ -166,27 +170,58 @@ object AdbHub {
                     return@Thread
                 }
                 if (probeGen != gen || state != AdbState.CONNECTED) break
-                val m = instance ?: break
-                val t0 = android.os.SystemClock.elapsedRealtime()
-                val bad = probeOnce(m)
-                val ms = android.os.SystemClock.elapsedRealtime() - t0
                 n++
-                if (bad == null) {
-                    if (n == 1 || n % 6 == 0) {
-                        Log.i("SessionHub", "adb: probe ok ${ms}ms (#$n, pid=${android.os.Process.myPid()})")
+                val app = appCtx
+                if (app != null && Helper.alive) {
+                    if (!Helper.ping(app)) {
+                        Log.i("SessionHub", "helper: ping FAILED (#$n), pid=${android.os.Process.myPid()}")
                     }
-                } else {
-                    Log.i("SessionHub", "adb: probe FAILED after ${ms}ms (#$n): $bad, state=$state, pid=${android.os.Process.myPid()}")
-                    if (probeGen == gen && state == AdbState.CONNECTED) {
-                        state = AdbState.DISCONNECTED
-                        message = "Connection lost (probe): $bad"
+                }
+                if (!adbDead) {
+                    val m = instance
+                    if (m == null) {
+                        adbDead = true
+                    } else {
+                        val t0 = android.os.SystemClock.elapsedRealtime()
+                        val bad = probeOnce(m)
+                        val ms = android.os.SystemClock.elapsedRealtime() - t0
+                        if (bad == null) {
+                            if (n == 1 || n % 6 == 0) {
+                                Log.i("SessionHub", "adb: probe ok ${ms}ms (#$n, helper=${Helper.alive}, pid=${android.os.Process.myPid()})")
+                            }
+                        } else {
+                            adbDead = true
+                            Log.i("SessionHub", "adb: probe FAILED after ${ms}ms (#$n): $bad, helper=${Helper.alive}, state=$state, pid=${android.os.Process.myPid()}")
+                        }
                     }
-                    break
+                }
+                if (adbDead) {
+                    if (Helper.alive) {
+                        if (probeGen == gen && state == AdbState.CONNECTED) {
+                            message = "Controls ready (helper). adb is not needed now."
+                        }
+                    } else {
+                        if (probeGen == gen && state == AdbState.CONNECTED) {
+                            state = AdbState.DISCONNECTED
+                            message = "Connection lost (probe)"
+                        }
+                        break
+                    }
                 }
             }
         }
         t.isDaemon = true
         t.name = "SessionHub-probe-loop"
+        t.start()
+    }
+
+    private fun startHelper(app: Context, m: AbsAdbConnectionManager) {
+        val t = Thread {
+            val ok = Helper.ensure(app) { cmd -> runShell(m, cmd) }
+            Log.i("SessionHub", "helper: ensure -> $ok, pid=${android.os.Process.myPid()}")
+        }
+        t.isDaemon = true
+        t.name = "SessionHub-helper-start"
         t.start()
     }
 
@@ -258,7 +293,9 @@ object AdbHub {
     fun refresh(ctx: Context) {
         val app = ctx.applicationContext
         val m = instance
-        Log.i("SessionHub", "adb: refresh called, state=$state, pid=${android.os.Process.myPid()}")
+        appCtx = app
+        Log.i("SessionHub", "adb: refresh called, state=$state, helper=${Helper.alive}, pid=${android.os.Process.myPid()}")
+        if (state == AdbState.CONNECTED && Helper.alive) return
         if (state == AdbState.CONNECTED) {
             val alive = try {
                 m != null && m.isConnected()
@@ -272,7 +309,17 @@ object AdbHub {
         }
         if (state == AdbState.DISCONNECTED) {
             val prefs = app.getSharedPreferences("sessionhub_adb", Context.MODE_PRIVATE)
-            if (prefs.getInt("last_port", -1) > 0) connect(app)
+            Thread {
+                if (state == AdbState.DISCONNECTED && Helper.ping(app)) {
+                    state = AdbState.CONNECTED
+                    message = "Controls ready (helper)"
+                    Log.i("SessionHub", "helper: still running, controls restored without adb, pid=${android.os.Process.myPid()}")
+                    startProbe()
+                    KeepAliveService.start(app)
+                } else if (state == AdbState.DISCONNECTED && prefs.getInt("last_port", -1) > 0) {
+                    connect(app)
+                }
+            }.start()
         }
     }
 
@@ -300,6 +347,7 @@ object AdbHub {
                     state = AdbState.CONNECTED
                     Log.i("SessionHub", "adb: connected on port $port")
                     startProbe()
+                    startHelper(app, m)
                     message = "Wireless debugging connected (port $port)"
                     KeepAliveService.start(app)
                     return true
@@ -385,7 +433,10 @@ object AdbHub {
         }
         state = AdbState.DISCONNECTED
         message = "Disconnected"
-        appCtx?.let { KeepAliveService.stop(it) }
+        appCtx?.let { a ->
+            Thread { Helper.quit(a) }.start()
+            KeepAliveService.stop(a)
+        }
     }
 
     // ---------- input ----------
@@ -400,11 +451,21 @@ object AdbHub {
     /** Blocking. Call from a background thread. Returns the shell output, or null if not connected. */
     fun execBlocking(cmd: String): String? {
         if (state != AdbState.CONNECTED) return null
+        val app0 = appCtx
+        if (app0 != null && Helper.alive) {
+            val r = Helper.call(app0, cmd)
+            if (r != null && !r.startsWith("ERR")) return r
+            Log.i("SessionHub", "helper: exec failed ($r), trying adb")
+        }
         val m = instance ?: return null
         return try {
             runShell(m, cmd)
         } catch (t: Throwable) {
             Log.i("SessionHub", "adb: exec failed: $t")
+            if (Helper.alive) {
+                message = "adb lost, helper active: ${t.message}"
+                return null
+            }
             state = AdbState.DISCONNECTED
             message = "Connection lost: ${t.message}"
             val app = appCtx
@@ -428,14 +489,25 @@ object AdbHub {
 
     private fun input(cmd: String) {
         if (state != AdbState.CONNECTED) return
-        val m = instance ?: return
+        val app0 = appCtx
         io.execute {
+            if (app0 != null && Helper.alive) {
+                val r = Helper.call(app0, cmd)
+                if (r != null && !r.startsWith("ERR")) return@execute
+                Log.i("SessionHub", "helper: input failed ($r), trying adb")
+            }
+            val m = instance
+            if (m == null) return@execute
             try {
                 runShell(m, cmd)
             } catch (t: Throwable) {
                 Log.i("SessionHub", "adb: input failed: $t")
-                state = AdbState.DISCONNECTED
-                message = "Connection lost: ${t.message}"
+                if (Helper.alive) {
+                    message = "adb lost, helper active: ${t.message}"
+                } else {
+                    state = AdbState.DISCONNECTED
+                    message = "Connection lost: ${t.message}"
+                }
             }
         }
     }
