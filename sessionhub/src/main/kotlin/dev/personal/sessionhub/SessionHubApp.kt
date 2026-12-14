@@ -25,6 +25,16 @@ class SessionHubApp : Application() {
         BlackBoxCore.get().doCreate()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        Log.i("SessionHub", "mem: onTrimMemory level=$level pid=${android.os.Process.myPid()}")
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        Log.i("SessionHub", "mem: onLowMemory pid=${android.os.Process.myPid()}")
+    }
+
     companion object {
         lateinit var instance: SessionHubApp
             private set
