@@ -535,19 +535,30 @@ object AdbHub {
         }
     }
 
+    /** Nilo-log ang output ng `input` kung may laman (error ng shell). Hindi nilo-log ang tina-type. */
+    private fun logInputOut(via: String, cmd: String, out: String) {
+        val o = out.trim()
+        if (o.isEmpty()) return
+        val kind = if (cmd.contains(" text ")) "text" else "input"
+        Log.i("SessionHub", "$via: $kind output: " + o.take(120))
+    }
+
     private fun input(cmd: String) {
         if (state != AdbState.CONNECTED) return
         val app0 = appCtx
         io.execute {
             if (app0 != null && Helper.alive) {
                 val r = Helper.call(app0, cmd)
-                if (r != null && !r.startsWith("ERR")) return@execute
+                if (r != null && !r.startsWith("ERR")) {
+                    logInputOut("helper", cmd, r)
+                    return@execute
+                }
                 Log.i("SessionHub", "helper: input failed ($r), trying adb")
             }
             val m = instance
             if (m == null) return@execute
             try {
-                runShell(m, cmd)
+                logInputOut("adb", cmd, runShell(m, cmd))
             } catch (t: Throwable) {
                 Log.i("SessionHub", "adb: input failed: $t")
                 if (Helper.alive) {
