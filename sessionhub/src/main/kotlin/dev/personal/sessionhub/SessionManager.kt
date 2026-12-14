@@ -56,6 +56,7 @@ class Session(val index: Int) {
     @Volatile var lastFrameAt: Long = 0L
     @Volatile var framesSeen: Int = 0
     @Volatile var startedAt: Long = 0L
+    @Volatile var landscape: Boolean = false
     @Volatile var tileView: View? = null
     @Volatile var fullView: View? = null
     var display: VirtualDisplay? = null
@@ -341,11 +342,13 @@ class SessionManager(private val app: Context) {
     private fun ensureDisplay(s: Session) {
         if (s.display != null) return
         val p = preset(s.index)
-        val reader = ImageReader.newInstance(p.w, p.h, PixelFormat.RGBA_8888, 2)
+        val pw = if (s.landscape) p.h else p.w
+        val ph = if (s.landscape) p.w else p.h
+        val reader = ImageReader.newInstance(pw, ph, PixelFormat.RGBA_8888, 2)
         reader.setOnImageAvailableListener({ r -> onImage(s, r) }, frameHandler)
         val dm = app.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val vd = dm.createVirtualDisplay(
-            "SessionHub-${s.index + 1}", p.w, p.h, p.dpi, reader.surface,
+            "SessionHub-${s.index + 1}", pw, ph, p.dpi, reader.surface,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
         )
@@ -353,13 +356,48 @@ class SessionManager(private val app: Context) {
             reader.close()
             throw IllegalStateException("createVirtualDisplay returned null")
         }
-        val bmp = Bitmap.createBitmap(p.w, p.h, Bitmap.Config.ARGB_8888)
+        val bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
         bmp.eraseColor(Color.BLACK)
         s.reader = reader
         s.display = vd
         s.displayId = vd.display.displayId
         s.frame = bmp
-        Log.i("SessionHub", "session ${s.index + 1}: display id ${s.displayId} (${p.w}x${p.h})")
+        Log.i("SessionHub", "session ${s.index + 1}: display id ${s.displayId} (${pw}x${ph})")
+    }
+
+    /** Palitan ang portrait/landscape ng session (resize ng VirtualDisplay). Hindi pa napapatunayan sa X6837: tingnan ang log "rotate". */
+    fun rotate(s: Session) {
+        s.landscape = !s.landscape
+        val vd = s.display
+        if (vd == null) {
+            Log.i("SessionHub", "session ${s.index + 1}: rotate -> landscape=${s.landscape} (display not created yet)")
+            notifyChange()
+            return
+        }
+        try {
+            val p = preset(s.index)
+            val w = if (s.landscape) p.h else p.w
+            val h = if (s.landscape) p.w else p.h
+            val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+            newReader.setOnImageAvailableListener({ r -> onImage(s, r) }, frameHandler)
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(Color.BLACK)
+            val old = s.reader
+            vd.resize(w, h, p.dpi)
+            vd.surface = newReader.surface
+            s.reader = newReader
+            s.scratch = null
+            s.frame = bmp
+            try {
+                old?.close()
+            } catch (t: Throwable) {
+            }
+            Log.i("SessionHub", "session ${s.index + 1}: rotate OK -> ${w}x${h} landscape=${s.landscape}")
+        } catch (t: Throwable) {
+            s.landscape = !s.landscape
+            Log.w("SessionHub", "session ${s.index + 1}: rotate FAILED: $t")
+        }
+        notifyChange()
     }
 
     private fun releaseDisplay(s: Session) {
