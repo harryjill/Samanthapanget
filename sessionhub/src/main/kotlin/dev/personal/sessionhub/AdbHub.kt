@@ -140,7 +140,7 @@ object AdbHub {
 
     /** Sinusubukan ang totoong koneksyon: isang maliit na "echo". Null kapag ok; text ng dahilan kapag hindi. */
     private fun probeOnce(m: AbsAdbConnectionManager): String? {
-        val f = probeIo.submit<String> { runShell(m, "echo sessionhub-hb") }
+        val f = probeIo.submit<String> { runShell(m, "echo sessionhub-hb", 3000L) }
         return try {
             val out = f.get(5, TimeUnit.SECONDS)
             if (out.contains("sessionhub-hb")) null else "unexpected reply"
@@ -512,10 +512,60 @@ object AdbHub {
         }
     }
 
-    private fun runShell(m: AbsAdbConnectionManager, cmd: String): String {
+    /**
+     * Binabasa ang output ng shell nang hindi gumagamit ng readBytes().
+     * Ang libadb-android 3.1.1 ay may bug: kapag nag-close ang peer, ang read() ay minsan
+     * nagtatapon ng "Stream closed." (kahit normal na tapos lang ang command) at minsan
+     * nakabitin nang walang hanggan. Kaya: poll gamit ang available(), ituring na EOF ang
+     * "Stream closed", at tapusin kapag tahimik na nang 300ms pagkatapos may data.
+     */
+    private fun runShell(m: AbsAdbConnectionManager, cmd: String, timeoutMs: Long = 8000L): String {
         val st = m.openStream("shell:$cmd")
         try {
-            return st.openInputStream().use { String(it.readBytes()) }
+            val inp = st.openInputStream()
+            val buf = ByteArray(65536)
+            val out = java.io.ByteArrayOutputStream()
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            var lastData = -1L
+            while (true) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - t0 > timeoutMs) {
+                    if (out.size() > 0) break
+                    throw java.io.IOException("shell timeout ${timeoutMs}ms")
+                }
+                if (out.size() > 0 && lastData > 0L && now - lastData > 300L) break
+                val n = try {
+                    inp.available()
+                } catch (e: java.io.IOException) {
+                    -2
+                }
+                if (n == -2) {
+                    // sarado na; baka may natira pang data sa buffer
+                    try {
+                        val r = inp.read(buf, 0, buf.size)
+                        if (r > 0) {
+                            out.write(buf, 0, r)
+                            lastData = android.os.SystemClock.elapsedRealtime()
+                            continue
+                        }
+                    } catch (e: java.io.IOException) {
+                    }
+                    break
+                }
+                if (n > 0) {
+                    val r = try {
+                        inp.read(buf, 0, minOf(buf.size, n))
+                    } catch (e: java.io.IOException) {
+                        -1
+                    }
+                    if (r < 0) break
+                    out.write(buf, 0, r)
+                    lastData = android.os.SystemClock.elapsedRealtime()
+                } else {
+                    Thread.sleep(20L)
+                }
+            }
+            return String(out.toByteArray())
         } finally {
             try {
                 st.close()
