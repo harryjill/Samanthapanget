@@ -1,6 +1,9 @@
 package dev.personal.sessionhub
 
+import android.app.ActivityManager
 import android.app.ActivityOptions
+import android.app.Application
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
@@ -13,6 +16,7 @@ import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -22,6 +26,9 @@ import android.view.View
 import top.niunaijun.blackbox.BlackBoxCore
 import java.io.File
 import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 
 class Preset(val label: String, val w: Int, val h: Int, val dpi: Int)
@@ -215,6 +222,7 @@ class SessionManager(private val app: Context) {
             val out = AdbHub.execBlocking(cmd)
             Log.i("SessionHub", "home launch via adb: $out")
             if (out == null) {
+                Log.i("SessionHub", "session ${idx + 1}: home launch got null, adb=${AdbHub.state}, pid=${android.os.Process.myPid()}")
                 fail(s, "home launch failed: controls disconnected")
             } else if (out.contains("Error") || out.contains("Exception")) {
                 fail(s, "home launch failed: ${out.trim().take(400)}")
@@ -475,27 +483,180 @@ class SessionManager(private val app: Context) {
         return Stats(cpu, ups, cores)
     }
 
-    fun readLog(): String = try {
-        val p = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "30000")
-            .redirectErrorStream(true).start()
-        val mine = "dev.personal.sessionhub"
-        val lines = p.inputStream.bufferedReader().readLines()
-        p.destroy()
-        lines
-            .filter { l ->
-                l.contains("SessionHub") ||
-                    l.contains("AndroidRuntime") ||
-                    l.contains("FATAL") ||
-                    l.contains("BlackBox") ||
-                    ((l.contains("ActivityManager") || l.contains("ActivityTaskManager") ||
-                        l.contains("lowmemorykiller") || l.contains("am_kill") ||
-                        l.contains("am_proc_died")) && l.contains(mine))
-            }
-            .takeLast(150)
-            .joinToString("\n")
-            .takeLast(14000)
-            .ifEmpty { "(no matching log lines)" }
+    // ---------- diagnostics (logging only; walang binago sa logic ng koneksyon) ----------
+
+    private val logFile = File(app.filesDir, "sessionhub-log.txt")
+    private val logOld = File(app.filesDir, "sessionhub-log.old")
+    private val logLock = Any()
+
+    init {
+        if (isMainProcess()) {
+            startRecorder()
+            startHeartbeat()
+        }
+    }
+
+    private fun isMainProcess(): Boolean = try {
+        Application.getProcessName() == app.packageName
     } catch (t: Throwable) {
-        "logcat failed: $t"
+        true
+    }
+
+    private fun fmtTime(ms: Long): String =
+        SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(ms))
+
+    private fun keep(l: String): Boolean =
+        l.contains("SessionHub") || l.contains("AndroidRuntime") ||
+            l.contains("FATAL") || l.contains("BlackBox")
+
+    private fun appendLog(line: String) {
+        synchronized(logLock) {
+            try {
+                if (logFile.length() > 400_000L) {
+                    logOld.delete()
+                    logFile.renameTo(logOld)
+                }
+                logFile.appendText(line + "\n")
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    /** Sinasalo ang logcat ng sariling app (kasama ang :pN) sa file, para hindi matabunan ng ingay ng laro. */
+    private fun startRecorder() {
+        val pid = android.os.Process.myPid()
+        val lastPid = prefs.getInt("last_pid", -1)
+        val lastBeat = prefs.getLong("last_beat", 0L)
+        val ago = if (lastBeat > 0L) "${(System.currentTimeMillis() - lastBeat) / 1000}s" else "n/a"
+        Log.i("SessionHub", "manager: started pid=$pid, previous pid=$lastPid, last heartbeat $ago ago")
+        prefs.edit().putInt("last_pid", pid).apply()
+        val t = Thread {
+            try {
+                val dump = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "threadtime"))
+                val old = dump.inputStream.bufferedReader().readLines().filter { keep(it) }.takeLast(300)
+                dump.destroy()
+                appendLog("=== buffer at start, pid=$pid ===")
+                for (l in old) appendLog(l)
+                appendLog("=== live ===")
+                val p = Runtime.getRuntime().exec(arrayOf("logcat", "-T", "1", "-v", "threadtime"))
+                p.inputStream.bufferedReader().forEachLine { l -> if (keep(l)) appendLog(l) }
+            } catch (e: Throwable) {
+                Log.w("SessionHub", "log recorder stopped: $e")
+            }
+        }
+        t.isDaemon = true
+        t.name = "SessionHub-logrec"
+        t.start()
+    }
+
+    /** Bawat 5 segundo: pid, adb state, RAM. Ito ang timeline bago mag-disconnect. */
+    private fun startHeartbeat() {
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val ht = HandlerThread("SessionHub-hb")
+        ht.start()
+        val h = Handler(ht.looper)
+        h.post(object : Runnable {
+            override fun run() {
+                try {
+                    val mi = ActivityManager.MemoryInfo()
+                    am.getMemoryInfo(mi)
+                    val mine = am.runningAppProcesses
+                        ?.filter { it.pkgList?.contains(app.packageName) == true } ?: emptyList()
+                    var pssKb = 0
+                    val parts = ArrayList<String>()
+                    if (mine.isNotEmpty()) {
+                        val infos = am.getProcessMemoryInfo(mine.map { it.pid }.toIntArray())
+                        for (i in mine.indices) {
+                            val kb = infos[i].totalPss
+                            pssKb += kb
+                            parts.add("${mine[i].processName.substringAfter(':', "main")}=${kb / 1024}M")
+                        }
+                    }
+                    Log.i(
+                        "SessionHubHB",
+                        "hb pid=${android.os.Process.myPid()} adb=${AdbHub.state} " +
+                            "avail=${mi.availMem / 1048576}M low=${mi.lowMemory} thr=${mi.threshold / 1048576}M " +
+                            "procs=${mine.size} pss=${pssKb / 1024}M [${parts.joinToString(" ")}] running=${running()}"
+                    )
+                    prefs.edit().putLong("last_beat", System.currentTimeMillis()).apply()
+                } catch (e: Throwable) {
+                    Log.w("SessionHubHB", "hb failed: $e")
+                }
+                h.postDelayed(this, 5000L)
+            }
+        })
+    }
+
+    private fun reasonName(r: Int): String = when (r) {
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+        ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED(killed)"
+        ApplicationExitInfo.REASON_CRASH -> "CRASH"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+        ApplicationExitInfo.REASON_ANR -> "ANR"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "EXIT_SELF"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+        ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+        ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+        ApplicationExitInfo.REASON_DEPENDENCY_DIED -> "DEPENDENCY_DIED"
+        ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
+        ApplicationExitInfo.REASON_OTHER -> "OTHER"
+        else -> "reason=$r"
+    }
+
+    /** Opisyal na talaan ng Android kung bakit namatay ang mga process ng app (hal. LOW_MEMORY). */
+    private fun exitReasons(): String = try {
+        val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val list = am.getHistoricalProcessExitReasons(app.packageName, 0, 10)
+        if (list.isEmpty()) {
+            "(walang naitala)"
+        } else {
+            list.joinToString("\n") { e ->
+                "${fmtTime(e.timestamp)} pid=${e.pid} ${e.processName} ${reasonName(e.reason)} " +
+                    "imp=${e.importance} pss=${e.pss / 1024}M ${e.description ?: ""}"
+            }
+        }
+    } catch (e: Throwable) {
+        "exit reasons failed: $e"
+    }
+
+    private fun readRecorded(): List<String> = synchronized(logLock) {
+        try {
+            val out = ArrayList<String>()
+            if (logOld.exists()) out.addAll(logOld.readLines())
+            if (logFile.exists()) out.addAll(logFile.readLines())
+            out
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun cut(l: String): String = if (l.length > 200) l.take(200) + "..." else l
+
+    fun readLog(): String = try {
+        val sb = StringBuilder()
+        sb.append("now ${fmtTime(System.currentTimeMillis())}  pid=${android.os.Process.myPid()}\n")
+        sb.append("adb=${AdbHub.state} / ${AdbHub.message}\n")
+        sb.append("${Build.MODEL}  sdk=${Build.VERSION.SDK_INT}\n")
+        sb.append("\n[A] PROCESS EXITS (talaan ng Android)\n").append(exitReasons()).append("\n")
+        val all = readRecorded()
+        if (all.isEmpty()) {
+            sb.append("\n(recorder file walang laman - baka hinaharang ang logcat)\n")
+        } else {
+            val ev = all.filter { it.contains("SessionHub") && !it.contains("SessionHubHB") }.takeLast(70)
+            sb.append("\n[B] EVENTS (adb, session, mem)\n")
+            for (l in ev) sb.append(cut(l)).append("\n")
+            val hb = all.filter { it.contains("SessionHubHB") }.takeLast(25)
+            sb.append("\n[C] HEARTBEAT (bawat 5s)\n")
+            for (l in hb) sb.append(cut(l)).append("\n")
+            val crash = all.filter { it.contains("AndroidRuntime") || it.contains("FATAL") }.takeLast(15)
+            sb.append("\n[D] CRASH\n")
+            for (l in crash) sb.append(cut(l)).append("\n")
+            val eng = all.filter { it.contains("BlackBox") }.takeLast(15)
+            sb.append("\n[E] ENGINE\n")
+            for (l in eng) sb.append(cut(l)).append("\n")
+        }
+        sb.toString()
+    } catch (t: Throwable) {
+        "readLog failed: $t"
     }
 }
