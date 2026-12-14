@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -162,15 +163,15 @@ class MainActivity : Activity() {
         val b = connBar ?: return
         when (AdbHub.state) {
             AdbState.CONNECTED -> {
-                b.text = "● Connected - controls ready"
+                b.text = "\u25CF Connected - controls ready"
                 b.setTextColor(Ui.OK)
             }
             AdbState.CONNECTING, AdbState.PAIRING -> {
-                b.text = "● ${AdbHub.state.name.lowercase().replaceFirstChar { it.uppercase() }}... ${AdbHub.message}"
+                b.text = "\u25CF ${AdbHub.state.name.lowercase().replaceFirstChar { it.uppercase() }}... ${AdbHub.message}"
                 b.setTextColor(Ui.ACCENT)
             }
             else -> {
-                b.text = "● Not connected - tap to open Connect controls"
+                b.text = "\u25CF Not connected - tap to open Connect controls"
                 b.setTextColor(Ui.BAD)
             }
         }
@@ -576,7 +577,7 @@ class MainActivity : Activity() {
             head.orientation = LinearLayout.HORIZONTAL
             head.gravity = Gravity.CENTER_VERTICAL
             head.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
-            val more = Ui.text(ctx, "⋮", 22f, Ui.TEXT, true)
+            val more = Ui.text(ctx, "\u22EE", 22f, Ui.TEXT, true)
             more.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 2), Ui.dp(ctx, 4), Ui.dp(ctx, 2))
             more.setOnClickListener { showMenu(more, s) }
             head.addView(more, LinearLayout.LayoutParams(WRAP, WRAP))
@@ -966,7 +967,7 @@ class MainActivity : Activity() {
         sendText(s, txt)
     }
 
-    private fun typingPanel(s: Session): LinearLayout {
+    private fun typingPanel(s: Session, compact: Boolean = false): LinearLayout {
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
         panel.setPadding(Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4))
@@ -1023,9 +1024,16 @@ class MainActivity : Activity() {
         }
 
         val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
+        row.orientation = if (compact) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
         row.setPadding(0, Ui.dp(this, 4), 0, 0)
+        val rp: (Float) -> LinearLayout.LayoutParams = { w ->
+            if (compact) {
+                val l = LinearLayout.LayoutParams(MATCH, WRAP)
+                l.topMargin = Ui.dp(this, 4)
+                l
+            } else rowParams(w)
+        }
 
         val live = Switch(this)
         live.text = "Live"
@@ -1038,14 +1046,14 @@ class MainActivity : Activity() {
             et.setText("")
             muted = false
         }
-        row.addView(live, rowParams(1.3f))
-        row.addView(Ui.button(this, "Paste") { pasteToDevice(s) }, rowParams(1.2f))
+        row.addView(live, rp(1.3f))
+        row.addView(Ui.button(this, "Paste") { pasteToDevice(s) }, rp(1.2f))
         row.addView(Ui.button(this, "Send") {
             if (liveOn) toast("Live is ON: letters are sent as you type. Turn Live off to use Send.")
             else sendBox()
-        }, rowParams(1f))
-        row.addView(Ui.button(this, "Enter") { sendKeyAll(s, 66) }, rowParams(1f))
-        row.addView(Ui.button(this, "Del") { sendKeyAll(s, 67) }, rowParams(1f))
+        }, rp(1f))
+        row.addView(Ui.button(this, "Enter") { sendKeyAll(s, 66) }, rp(1f))
+        row.addView(Ui.button(this, "Del") { sendKeyAll(s, 67) }, rp(1f))
         panel.addView(row, LinearLayout.LayoutParams(MATCH, WRAP))
         return panel
     }
@@ -1054,6 +1062,11 @@ class MainActivity : Activity() {
         val s = mgr.sessions[index]
         fullIndex = index
         overlay.removeAllViews()
+        if (s.landscape) {
+            openFullSide(index, s)
+            return
+        }
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
         val dm = resources.displayMetrics
         val pct = boxPct.coerceIn(35, 100)
@@ -1188,7 +1201,102 @@ class MainActivity : Activity() {
         refreshAll()
     }
 
+    /** Landscape: the whole app rotates, the game fills the left, all buttons are in a column on the right. */
+    private fun openFullSide(index: Int, s: Session) {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        overlay.setBackgroundColor(Color.BLACK)
+        overlay.setOnClickListener { }
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.HORIZONTAL
+        root.setBackgroundColor(Color.BLACK)
+        root.isClickable = true
+
+        zScale = 1f
+        zTx = 0f
+        zTy = 0f
+
+        val image = ImageView(this)
+        image.scaleType = ImageView.ScaleType.MATRIX
+        image.setBackgroundColor(Color.BLACK)
+        image.setImageBitmap(s.frame)
+        image.tag = s.frame
+        attachFullTouch(image, s)
+        fullImage = image
+        image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyZoom() }
+        image.post { applyZoom() }
+        s.fullView = image
+        root.addView(image, LinearLayout.LayoutParams(0, MATCH, 1f))
+
+        val side = LinearLayout(this)
+        side.orientation = LinearLayout.VERTICAL
+        side.setBackgroundColor(Ui.SURFACE)
+        side.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6))
+        fun sp(): LinearLayout.LayoutParams {
+            val l = LinearLayout.LayoutParams(MATCH, WRAP)
+            l.topMargin = Ui.dp(this, 4)
+            return l
+        }
+        side.addView(Ui.button(this, "< Dashboard") {
+            closeFull()
+            show(0)
+        }, sp())
+        side.addView(Ui.button(this, "Apps") { showHome(s) }, sp())
+        val toggle = Ui.button(this, "Start", true) {
+            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
+        }
+        fullToggle = toggle
+        side.addView(toggle, sp())
+        side.addView(Ui.button(this, "Restart") { mgr.restart(s) }, sp())
+        side.addView(Ui.button(this, "Portrait") {
+            mgr.rotate(s)
+            if (boxPct > 60) boxPct = 60
+            saveBox()
+            ui.postDelayed({
+                if (fullIndex == index) openFull(index)
+            }, 700L)
+        }, sp())
+
+        val label = Ui.text(this, "Device ${index + 1} - ${mgr.preset(index).label} - 1.0x", 12f, Ui.MUTED, true)
+        label.gravity = Gravity.CENTER
+        fullZoomText = label
+        side.addView(label, sp())
+        val zrow = LinearLayout(this)
+        zrow.orientation = LinearLayout.HORIZONTAL
+        zrow.addView(Ui.button(this, "-") { zoomBy(1f / 1.5f) }, rowParams(1f))
+        zrow.addView(Ui.button(this, "1x") { zoomReset() }, rowParams(1f))
+        zrow.addView(Ui.button(this, "+") { zoomBy(1.5f) }, rowParams(1f))
+        side.addView(zrow, sp())
+
+        val keys1 = LinearLayout(this)
+        keys1.orientation = LinearLayout.HORIZONTAL
+        keys1.addView(Ui.button(this, "Back") {
+            for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
+        }, rowParams(1f))
+        keys1.addView(Ui.button(this, "Home") {
+            for (t in targetsFor(s)) mgr.launchHome(t)
+        }, rowParams(1f))
+        side.addView(keys1, sp())
+        val keys2 = LinearLayout(this)
+        keys2.orientation = LinearLayout.HORIZONTAL
+        keys2.addView(Ui.button(this, "Vol -") { volume(false) }, rowParams(1f))
+        keys2.addView(Ui.button(this, "Vol +") { volume(true) }, rowParams(1f))
+        side.addView(keys2, sp())
+
+        side.addView(typingPanel(s, true), sp())
+
+        val sv = ScrollView(this)
+        sv.setBackgroundColor(Ui.SURFACE)
+        sv.addView(side, FrameLayout.LayoutParams(MATCH, WRAP))
+        root.addView(sv, LinearLayout.LayoutParams(Ui.dp(this, 190), MATCH))
+
+        overlay.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
+        overlay.visibility = View.VISIBLE
+        refreshAll()
+    }
+
     private fun closeFull() {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         mgr.sessions.getOrNull(fullIndex)?.fullView = null
         fullIndex = -1
         fullToggle = null
