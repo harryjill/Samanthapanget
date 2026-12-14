@@ -297,6 +297,30 @@ class SessionManager(private val app: Context) {
         pkg
     }
 
+    /** Tinatanggal ang app sa loob ng session na ito (hindi ang app sa host phone). */
+    fun uninstallApp(s: Session, pkg: String, done: (String) -> Unit) {
+        Thread {
+            val msg = try {
+                try {
+                    BlackBoxCore.get().stopPackage(pkg, s.userId)
+                } catch (t: Throwable) {
+                    Log.w("SessionHub", "stop before uninstall $pkg failed: $t")
+                }
+                BlackBoxCore.get().uninstallPackageAsUser(pkg, s.userId)
+                s.launched.remove(pkg)
+                Log.i("SessionHub", "session ${s.index + 1}: uninstalled $pkg")
+                "Deleted $pkg"
+            } catch (t: Throwable) {
+                Log.e("SessionHub", "uninstall $pkg failed", t)
+                "Delete failed: $t"
+            }
+            main.post {
+                done(msg)
+                notifyChange()
+            }
+        }.start()
+    }
+
     fun cloneApp(s: Session, pkg: String, done: (String) -> Unit) {
         Thread {
             val msg = try {
