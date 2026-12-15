@@ -683,6 +683,7 @@ class MainActivity : Activity() {
         m.add(0, 3, 0, if (s.state == State.STOPPED) "Start" else "Stop")
         m.add(0, 4, 0, "Restart")
         m.add(0, 6, 0, "Show device home")
+        m.add(0, 7, 0, "Device info (brand / model)")
         val q = m.addSubMenu("Quality (${mgr.preset(s.index).label})")
         Presets.ALL.forEachIndexed { i, p -> q.add(0, 10 + i, 0, "${p.label} ${p.w}x${p.h}") }
         m.add(0, 5, 0, "Diagnostics")
@@ -694,11 +695,50 @@ class MainActivity : Activity() {
                 4 -> mgr.restart(s)
                 5 -> showDiagnostics()
                 6 -> mgr.launchHome(s)
+                7 -> showDeviceInfo(s)
                 10, 11, 12 -> mgr.setPreset(s, Presets.ALL[item.itemId - 10])
             }
             true
         }
         pm.show()
+    }
+
+    // ---------- device info (brand / manufacturer / model shown to the apps inside) ----------
+
+    private fun showDeviceInfo(s: Session) {
+        val cur = mgr.deviceInfo(s.index)
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        val pad = Ui.dp(this, 16)
+        col.setPadding(pad, pad, pad, 0)
+        fun field(hint: String, value: String): EditText {
+            val e = EditText(this)
+            e.hint = hint
+            e.setText(value)
+            e.setSingleLine(true)
+            e.setTextColor(Ui.TEXT)
+            e.setHintTextColor(Ui.MUTED)
+            col.addView(e, LinearLayout.LayoutParams(MATCH, WRAP))
+            return e
+        }
+        val eb = field("Brand (example: samsung)", cur.first)
+        val em = field("Manufacturer (example: samsung)", cur.second)
+        val eo = field("Model (example: SM-A546E)", cur.third)
+        val note = Ui.text(this, "Blank = real phone. Applies when the apps of this device are started again (Restart). Only Brand, Manufacturer and Model change; the Android version and the hardware stay the same.", 12f, Ui.MUTED)
+        col.addView(note, LinearLayout.LayoutParams(MATCH, WRAP))
+        AlertDialog.Builder(this, DARK)
+            .setTitle("Device ${s.index + 1} - device info")
+            .setView(col)
+            .setPositiveButton("Save") { _, _ ->
+                mgr.setDeviceInfo(s.index, eb.text.toString(), em.text.toString(), eo.text.toString())
+                toast("Saved. Restart this device to apply.")
+            }
+            .setNeutralButton("Reset") { _, _ ->
+                mgr.setDeviceInfo(s.index, "", "", "")
+                toast("Reset to the real phone. Restart this device to apply.")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------- apps inside a device ----------
