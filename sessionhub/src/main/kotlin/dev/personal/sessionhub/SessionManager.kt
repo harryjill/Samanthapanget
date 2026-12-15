@@ -81,6 +81,9 @@ class SessionManager(private val app: Context) {
     private val work = Handler(workThread.looper)
     private val cores = Runtime.getRuntime().availableProcessors()
 
+    /** Roblox recovery: rejoin target, scheduled rejoin, unchanged screen. */
+    val roblox = RobloxRecovery(app, this)
+
     private var lastTicks = 0L
     private var lastTime = 0L
     private var lastFrames = 0
@@ -314,9 +317,9 @@ class SessionManager(private val app: Context) {
     }
 
     /** Launches a package of this clone on the session's own virtual display. Safe to call from any thread. */
-    fun launchApp(s: Session, pkg: String) {
+    fun launchApp(s: Session, pkg: String, link: Uri? = null) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            main.post { launchApp(s, pkg) }
+            main.post { launchApp(s, pkg, link) }
             return
         }
         try {
@@ -328,11 +331,30 @@ class SessionManager(private val app: Context) {
             return
         }
         val displayId = s.displayId
-        work.post { launchAppNow(s, pkg, displayId) }
+        work.post { launchAppNow(s, pkg, displayId, link) }
+    }
+
+    /**
+     * Roblox rejoin: isara ang app ng session na ito, maghintay sandali, buksan ulit.
+     * May link = diretso sa game/server na iyon.
+     */
+    fun rejoin(s: Session, pkg: String, link: Uri?) {
+        lastStopAt = SystemClock.elapsedRealtime()
+        work.post {
+            Log.i("SessionHub", "session ${s.index + 1}: rejoin $pkg link=${if (link != null) "yes" else "no"}")
+            try {
+                BlackBoxCore.get().stopPackage(pkg, s.userId)
+            } catch (t: Throwable) {
+                Log.w("SessionHub", "rejoin stop $pkg failed: $t")
+            }
+            SystemClock.sleep(1800L)
+            val d = s.displayId
+            if (s.state == State.RUNNING && d >= 0) launchAppNow(s, pkg, d, link)
+        }
     }
 
     /** Runs on the work thread: a slow startActivity can no longer freeze the UI (ANR). */
-    private fun launchAppNow(s: Session, pkg: String, displayId: Int) {
+    private fun launchAppNow(s: Session, pkg: String, displayId: Int, link: Uri? = null) {
         val t0 = SystemClock.elapsedRealtime()
         try {
             val guard = minFreeMb
@@ -359,7 +381,21 @@ class SessionManager(private val app: Context) {
                 return
             }
             intent.putExtra("sessionhub.display_id", displayId)
-            BlackBoxCore.get().startActivity(intent, s.userId)
+            var opened = false
+            if (link != null) {
+                try {
+                    val view = Intent(Intent.ACTION_VIEW, link)
+                    view.setPackage(pkg)
+                    view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    view.putExtra("sessionhub.display_id", displayId)
+                    BlackBoxCore.get().startActivity(view, s.userId)
+                    opened = true
+                    Log.i("SessionHub", "session ${s.index + 1}: opened $pkg with link")
+                } catch (t: Throwable) {
+                    Log.w("SessionHub", "session ${s.index + 1}: link launch failed, normal launch: ${why(t)}")
+                }
+            }
+            if (!opened) BlackBoxCore.get().startActivity(intent, s.userId)
             Log.i("SessionHub", "session ${s.index + 1}: startActivity $pkg took ${SystemClock.elapsedRealtime() - t0}ms")
             main.post {
                 s.launched.add(pkg)
@@ -497,37 +533,51 @@ class SessionManager(private val app: Context) {
         Log.i("SessionHub", "session ${s.index + 1}: display id ${s.displayId} (${pw}x${ph})")
     }
 
-    /** Palitan ang portrait/landscape ng session (resize ng VirtualDisplay). Hindi pa napapatunayan sa X6837: tingnan ang log "rotate". */
+    /**
+     * Palitan ang portrait/landscape ng session. v15: hindi na simpleng resize ng VirtualDisplay
+     * (ang app sa loob ay hindi nagre-layout kaya hiwa/magulo ang larawan). Ngayon: isinasara ang
+     * apps ng session, gumagawa ng BAGONG display sa bagong laki, ipinapakita ulit ang home,
+     * at binubuksan ulit ang mga app (Roblox na may rejoin target ay babalik sa target).
+     * HINDI pa nasusubukan sa X6837: tingnan ang log "rotate:".
+     */
     fun rotate(s: Session) {
         s.landscape = !s.landscape
-        val vd = s.display
-        if (vd == null) {
-            Log.i("SessionHub", "session ${s.index + 1}: rotate -> landscape=${s.landscape} (display not created yet)")
+        if (s.display == null || s.state != State.RUNNING) {
+            Log.i("SessionHub", "rotate: session ${s.index + 1} landscape=${s.landscape} (display not running, applies on next start)")
             notifyChange()
             return
         }
-        try {
-            val p = preset(s.index)
-            val w = if (s.landscape) p.h else p.w
-            val h = if (s.landscape) p.w else p.h
-            val newReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
-            newReader.setOnImageAvailableListener({ r -> onImage(s, r) }, frameHandler)
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            bmp.eraseColor(Color.BLACK)
-            val old = s.reader
-            vd.resize(w, h, p.dpi)
-            vd.surface = newReader.surface
-            s.reader = newReader
-            s.scratch = null
-            s.frame = bmp
+        val pkgs = ArrayList<String>(s.launched)
+        Log.i("SessionHub", "rotate: session ${s.index + 1} -> landscape=${s.landscape}, recreate display, reopen ${pkgs.size} app(s)")
+        lastStopAt = SystemClock.elapsedRealtime()
+        for (p in pkgs) {
             try {
-                old?.close()
+                BlackBoxCore.get().stopPackage(p, s.userId)
             } catch (t: Throwable) {
+                Log.w("SessionHub", "rotate: stop $p failed: $t")
             }
-            Log.i("SessionHub", "session ${s.index + 1}: rotate OK -> ${w}x${h} landscape=${s.landscape}")
+        }
+        s.launched.clear()
+        releaseDisplay(s)
+        try {
+            ensureDisplay(s)
         } catch (t: Throwable) {
             s.landscape = !s.landscape
-            Log.w("SessionHub", "session ${s.index + 1}: rotate FAILED: $t")
+            Log.w("SessionHub", "rotate: FAILED to recreate display: ${why(t)}")
+            fail(s, "rotate failed: ${why(t)}")
+            return
+        }
+        launchHome(s)
+        var delay = 3000L
+        for (p in pkgs) {
+            val d = delay
+            main.postDelayed({
+                if (s.state == State.RUNNING) {
+                    val link = if (p in RobloxRecovery.PACKAGES && roblox.master && roblox.enabled(s.index)) roblox.targetUri(s.index) else null
+                    launchApp(s, p, link)
+                }
+            }, d)
+            delay += 2500L
         }
         notifyChange()
     }
@@ -663,6 +713,7 @@ class SessionManager(private val app: Context) {
         if (isMainProcess()) {
             startRecorder()
             startHeartbeat()
+            roblox.start()
         }
     }
 
@@ -819,7 +870,7 @@ class SessionManager(private val app: Context) {
                     main.postDelayed({
                         if (s.state == State.RUNNING) {
                             Log.i("SessionHub", "session ${s.index + 1}: auto recovery relaunch $pkg (try ${s.recoverTimes.size})")
-                            launchApp(s, pkg)
+                            launchApp(s, pkg, roblox.linkForCrash(s, pkg))
                         }
                     }, d)
                     delay += 2500L
