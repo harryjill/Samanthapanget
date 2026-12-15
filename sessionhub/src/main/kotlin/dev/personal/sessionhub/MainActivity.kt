@@ -456,6 +456,35 @@ class MainActivity : Activity() {
             }, rowParams(1f))
         }
         c5.addView(row5, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        c5.addView(Ui.text(this, "Big view rate (smoothness, uses more CPU)", 13f, Ui.MUTED))
+        val rowFull = LinearLayout(this)
+        rowFull.orientation = LinearLayout.HORIZONTAL
+        for (f in listOf(10, 15, 30)) {
+            rowFull.addView(Ui.button(this, "$f fps") {
+                mgr.fullFps = f
+                toast("Big view rate: $f fps")
+            }, rowParams(1f))
+        }
+        c5.addView(rowFull, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        c5.addView(Ui.text(this, "Memory guard: do not open an app when free RAM is below", 13f, Ui.MUTED))
+        val rowMem = LinearLayout(this)
+        rowMem.orientation = LinearLayout.HORIZONTAL
+        for (m in listOf(0, 600, 1000, 1500)) {
+            rowMem.addView(Ui.button(this, if (m == 0) "Off" else "$m MB") {
+                mgr.minFreeMb = m
+                toast(if (m == 0) "Memory guard off" else "Memory guard: $m MB")
+            }, rowParams(1f))
+        }
+        c5.addView(rowMem, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val swRec = Switch(this)
+        swRec.text = "Auto recovery (reopen the app if its process is killed)"
+        swRec.setTextColor(Ui.TEXT)
+        swRec.isChecked = mgr.autoRecover
+        swRec.setOnCheckedChangeListener { _, on -> mgr.autoRecover = on }
+        c5.addView(swRec, LinearLayout.LayoutParams(MATCH, WRAP))
         col.addView(c5, cardParams())
 
         col.addView(buttonRow(
