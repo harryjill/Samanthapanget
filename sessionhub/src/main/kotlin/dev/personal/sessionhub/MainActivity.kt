@@ -1309,11 +1309,6 @@ class MainActivity : Activity() {
         s.fullView = image
         area.addView(image, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Sariling keyboard ng device: lumalabas sa ibabaw ng laro kapag pinindot ang "KB".
-        val typeBar = deviceKeyboard(s)
-        typeBar.visibility = View.GONE
-        area.addView(typeBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
-
         var panelRef: View? = null
         var fabRef: Button? = null
 
@@ -1337,6 +1332,16 @@ class MainActivity : Activity() {
         buttons.add(sideButton("-") { zoomBy(1f / 1.5f) })
         buttons.add(sideButton("+") { zoomBy(1.5f) })
         buttons.add(sideButton("1x") { zoomReset() })
+        buttons.add(sideButton("Paste") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            if (txt.isEmpty()) {
+                toast("Clipboard is empty")
+            } else {
+                PasteBridge.send(this, s.userId, txt)
+                toast("Pasted to Device ${index + 1}")
+            }
+        })
         buttons.add(sideButton("Hide") {
             panelHidden = true
             panelRef?.visibility = View.GONE
@@ -1414,14 +1419,6 @@ class MainActivity : Activity() {
             fab.visibility = View.VISIBLE
         }
 
-        val kbBtn = sideButton("KB") {
-            typeBar.visibility = if (typeBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-        val klp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START)
-        klp.topMargin = Ui.dp(this, 6)
-        klp.leftMargin = Ui.dp(this, 6)
-        area.addView(kbBtn, klp)
-
         if (land) {
             root.addView(area, LinearLayout.LayoutParams(0, MATCH, 1f))
             root.addView(panel, LinearLayout.LayoutParams(Ui.dp(this, 128), MATCH))
@@ -1437,6 +1434,7 @@ class MainActivity : Activity() {
     }
 
     private var probeLast = ""
+    private var probeImeLast = ""
     private var probeRun: Runnable? = null
 
     /**
@@ -1456,6 +1454,18 @@ class MainActivity : Activity() {
                         } catch (t: Throwable) {
                             null
                         }
+                        val ime = try {
+                            AdbHub.execBlocking("dumpsys input_method | grep -i -E 'mInputShown|mShowRequested|mCurTokenDisplayId|mCurFocusedWindow=|mCurId|mCurFocusedWindowSoftInputMode'")
+                        } catch (t: Throwable) {
+                            null
+                        }
+                        if (ime != null) {
+                            val it2 = ime.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(8).joinToString(" | ")
+                            if (it2 != probeImeLast) {
+                                probeImeLast = it2
+                                android.util.Log.i("SessionHub", "ime probe: " + it2.take(700))
+                            }
+                        }
                         if (out != null) {
                             val txt = out.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(14).joinToString(" | ")
                             if (txt != probeLast) {
@@ -1465,7 +1475,7 @@ class MainActivity : Activity() {
                         }
                     }.start()
                 }
-                ui.postDelayed(this, 30000L)
+                ui.postDelayed(this, 8000L)
             }
         }
         probeRun = r
