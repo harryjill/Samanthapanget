@@ -67,6 +67,8 @@ class MainActivity : Activity() {
     private var zTy = 0f
     private var pendingInstall = -1
     private var boxPct = 60
+    private var controlMode = false
+    private var controlBanner: TextView? = null
     private var liveOn = true
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -528,6 +530,12 @@ class MainActivity : Activity() {
         else -> "Touch sync off - tap to turn on"
     }
 
+    private fun controlText(): String = when {
+        AdbHub.state != AdbState.CONNECTED -> "Control mode needs connected controls - tap to open Connect controls"
+        controlMode -> "Control mode on: tap or swipe a preview to press that device (open full view from the menu) - tap to turn off"
+        else -> "Control mode off: tapping a preview opens full view - tap to turn on"
+    }
+
     private fun sessionsView(): View {
         val col = pageColumn()
         val header = LinearLayout(this)
@@ -556,6 +564,20 @@ class MainActivity : Activity() {
         }
         syncBanner = banner
         col.addView(banner, cardParams())
+
+        val cb = Ui.text(this, controlText(), 12f, Ui.TEXT)
+        cb.background = Ui.round(this, Ui.SURFACE, 10)
+        cb.setPadding(bp, bp, bp, bp)
+        cb.setOnClickListener {
+            if (AdbHub.state != AdbState.CONNECTED) {
+                show(0)
+            } else {
+                controlMode = !controlMode
+                controlBanner?.text = controlText()
+            }
+        }
+        controlBanner = cb
+        col.addView(cb, cardParams())
 
         val inner = (resources.displayMetrics.widthPixels - Ui.dp(this, 32)) / 2 - Ui.dp(this, 24)
         val grid = LinearLayout(this)
@@ -620,6 +642,7 @@ class MainActivity : Activity() {
             val ilp = LinearLayout.LayoutParams(MATCH, h)
             ilp.topMargin = Ui.dp(ctx, 4)
             root.addView(image, ilp)
+            attachTouch(image, s)
 
             // status under the screen (tap it to copy the error)
             status.maxLines = 8
@@ -802,6 +825,7 @@ class MainActivity : Activity() {
         var downY = 0f
         var downT = 0L
         image.setOnTouchListener { v, ev ->
+            if (!controlMode) return@setOnTouchListener false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downX = ev.x
@@ -1117,6 +1141,76 @@ class MainActivity : Activity() {
         return panel
     }
 
+    /** Sariling keyboard ng device (nasa loob ng full view). Bawat key ay dumadaan sa sendText / sendKeyAll. */
+    private fun deviceKeyboard(s: Session): LinearLayout {
+        val box = LinearLayout(this)
+        box.orientation = LinearLayout.VERTICAL
+        box.setBackgroundColor(0xEE1F1A2B.toInt())
+        box.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
+        var shift = false
+        var symbols = false
+        val letters = listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")
+        val syms = listOf("1234567890", "@#\$%&*-+=/", "!?:;\"'()_")
+        val rows = LinearLayout(this)
+        rows.orientation = LinearLayout.VERTICAL
+        box.addView(rows, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        fun render() {
+            rows.removeAllViews()
+            val set = if (symbols) syms else letters
+            for ((ri, r) in set.withIndex()) {
+                val line = LinearLayout(this)
+                line.orientation = LinearLayout.HORIZONTAL
+                fun add(label: String, w: Float, action: () -> Unit) {
+                    val b = Ui.button(this, label, false, action)
+                    b.textSize = 14f
+                    b.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8))
+                    val lp = LinearLayout.LayoutParams(0, WRAP, w)
+                    lp.setMargins(Ui.dp(this, 1), Ui.dp(this, 1), Ui.dp(this, 1), Ui.dp(this, 1))
+                    line.addView(b, lp)
+                }
+                if (ri == 2 && !symbols) add(if (shift) "UP" else "up", 1.4f) {
+                    shift = !shift
+                    render()
+                }
+                for (c in r) {
+                    val out = if (!symbols && shift) c.uppercaseChar().toString() else c.toString()
+                    add(out, 1f) {
+                        sendText(s, out)
+                        if (shift) {
+                            shift = false
+                            render()
+                        }
+                    }
+                }
+                if (ri == 2) add("Del", 1.4f) { sendKeyAll(s, 67) }
+                rows.addView(line, LinearLayout.LayoutParams(MATCH, WRAP))
+            }
+            val bottom = LinearLayout(this)
+            bottom.orientation = LinearLayout.HORIZONTAL
+            fun addB(label: String, w: Float, action: () -> Unit) {
+                val b = Ui.button(this, label, false, action)
+                b.textSize = 13f
+                b.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8))
+                val lp = LinearLayout.LayoutParams(0, WRAP, w)
+                lp.setMargins(Ui.dp(this, 1), Ui.dp(this, 1), Ui.dp(this, 1), Ui.dp(this, 1))
+                bottom.addView(b, lp)
+            }
+            addB(if (symbols) "abc" else "123", 1.3f) {
+                symbols = !symbols
+                shift = false
+                render()
+            }
+            addB("Paste", 1.5f) { pasteToDevice(s) }
+            addB("space", 3f) { sendKeyAll(s, 62) }
+            addB(".", 1f) { sendKeyAll(s, 56) }
+            addB("Enter", 1.5f) { sendKeyAll(s, 66) }
+            rows.addView(bottom, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
+        render()
+        return box
+    }
+
     private var panelHidden = false
 
     private fun sideButton(label: String, filled: Boolean = false, onClick: () -> Unit): Button {
@@ -1136,8 +1230,10 @@ class MainActivity : Activity() {
         val s = mgr.sessions[index]
         fullIndex = index
         overlay.removeAllViews()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         if (autoLandscape && !s.landscape) mgr.rotate(s)
+        val land = s.landscape
+        requestedOrientation = if (land) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         overlay.setBackgroundColor(Color.BLACK)
         overlay.setOnClickListener { }
 
@@ -1146,7 +1242,7 @@ class MainActivity : Activity() {
         zTy = 0f
 
         val root = LinearLayout(this)
-        root.orientation = LinearLayout.HORIZONTAL
+        root.orientation = if (land) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         root.setBackgroundColor(Color.BLACK)
         root.isClickable = true
 
@@ -1165,20 +1261,50 @@ class MainActivity : Activity() {
         s.fullView = image
         area.addView(image, FrameLayout.LayoutParams(MATCH, MATCH))
 
-        // Typing bar: lumalabas sa ibabaw ng laro kapag pinindot ang "Keyboard".
-        val typeBar = typingPanel(s, false)
-        typeBar.setBackgroundColor(0xEE1F1A2B.toInt())
+        // Sariling keyboard ng device: lumalabas sa ibabaw ng laro kapag pinindot ang "KB".
+        val typeBar = deviceKeyboard(s)
         typeBar.visibility = View.GONE
-        val et = typeBar.getChildAt(0) as? EditText
-        et?.imeOptions = EditorInfo.IME_ACTION_SEND or
-            EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         area.addView(typeBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
 
-        val side = LinearLayout(this)
-        side.orientation = LinearLayout.VERTICAL
-        side.setBackgroundColor(Ui.SURFACE)
-        side.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
-        fun pair(x: Button, y: Button?): LinearLayout {
+        var panelRef: View? = null
+        var fabRef: Button? = null
+
+        val toggle = sideButton("Start", true) {
+            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
+        }
+        fullToggle = toggle
+
+        val buttons = ArrayList<Button>()
+        buttons.add(sideButton("< Dash") {
+            closeFull()
+            show(0)
+        })
+        buttons.add(sideButton("Apps") { showHome(s) })
+        buttons.add(toggle)
+        buttons.add(sideButton("Restart") { mgr.restart(s) })
+        buttons.add(sideButton(if (land) "Portrait" else "Landscape") {
+            mgr.rotate(s)
+            openFull(index)
+        })
+        buttons.add(sideButton("-") { zoomBy(1f / 1.5f) })
+        buttons.add(sideButton("+") { zoomBy(1.5f) })
+        buttons.add(sideButton("1x") { zoomReset() })
+        buttons.add(sideButton("Hide") {
+            panelHidden = true
+            panelRef?.visibility = View.GONE
+            fabRef?.visibility = View.VISIBLE
+            fabRef?.postDelayed({ applyZoom() }, 50L)
+        })
+        buttons.add(sideButton("Back") {
+            for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
+        })
+        buttons.add(sideButton("Home") {
+            for (t in targetsFor(s)) mgr.launchHome(t)
+        })
+        buttons.add(sideButton("Vol -") { volume(false) })
+        buttons.add(sideButton("Vol +") { volume(true) })
+
+        fun pairRow(x: Button, y: Button?): LinearLayout {
             val r = LinearLayout(this)
             r.orientation = LinearLayout.HORIZONTAL
             val l1 = LinearLayout.LayoutParams(0, WRAP, 1f)
@@ -1193,82 +1319,68 @@ class MainActivity : Activity() {
             return r
         }
 
-        val sv = ScrollView(this)
-        sv.setBackgroundColor(Ui.SURFACE)
-        sv.addView(side, FrameLayout.LayoutParams(MATCH, WRAP))
+        val panel: View
+        if (land) {
+            val side = LinearLayout(this)
+            side.orientation = LinearLayout.VERTICAL
+            side.setBackgroundColor(Ui.SURFACE)
+            side.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
+            var k = 0
+            while (k < buttons.size) {
+                side.addView(pairRow(buttons[k], buttons.getOrNull(k + 1)))
+                k += 2
+            }
+            val sv = ScrollView(this)
+            sv.setBackgroundColor(Ui.SURFACE)
+            sv.addView(side, FrameLayout.LayoutParams(MATCH, WRAP))
+            panel = sv
+        } else {
+            val bar = LinearLayout(this)
+            bar.orientation = LinearLayout.HORIZONTAL
+            bar.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
+            for (b in buttons) {
+                val lp = LinearLayout.LayoutParams(Ui.dp(this, 76), WRAP)
+                lp.rightMargin = Ui.dp(this, 4)
+                bar.addView(b, lp)
+            }
+            val hs = android.widget.HorizontalScrollView(this)
+            hs.setBackgroundColor(Ui.SURFACE)
+            hs.addView(bar, FrameLayout.LayoutParams(WRAP, WRAP))
+            panel = hs
+        }
+        panelRef = panel
 
         val fab = sideButton("Menu") {
             panelHidden = false
-            sv.visibility = View.VISIBLE
+            panelRef?.visibility = View.VISIBLE
             applyZoom()
         }
         fab.visibility = View.GONE
-
-        val toggle = sideButton("Start", true) {
-            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
-        }
-        fullToggle = toggle
-
-        side.addView(pair(
-            sideButton("< Dash") {
-                closeFull()
-                show(0)
-            },
-            sideButton("Apps") { showHome(s) }
-        ))
-        side.addView(pair(toggle, sideButton("Restart") { mgr.restart(s) }))
-        side.addView(pair(
-            sideButton("-") { zoomBy(1f / 1.5f) },
-            sideButton("+") { zoomBy(1.5f) }
-        ))
-        side.addView(pair(
-            sideButton("1x") { zoomReset() },
-            sideButton("Hide") {
-                panelHidden = true
-                sv.visibility = View.GONE
-                fab.visibility = View.VISIBLE
-                fab.postDelayed({ applyZoom() }, 50L)
-            }
-        ))
-        side.addView(pair(
-            sideButton("Back") {
-                for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
-            },
-            sideButton("Home") {
-                for (t in targetsFor(s)) mgr.launchHome(t)
-            }
-        ))
-        side.addView(pair(
-            sideButton("Vol -") { volume(false) },
-            sideButton("Vol +") { volume(true) }
-        ))
-        side.addView(pair(
-            sideButton("Keyboard") {
-                if (typeBar.visibility == View.VISIBLE) {
-                    typeBar.visibility = View.GONE
-                    val imm0 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                    imm0.hideSoftInputFromWindow(overlay.windowToken, 0)
-                } else {
-                    typeBar.visibility = View.VISIBLE
-                    et?.requestFocus()
-                    val imm1 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                    if (et != null) imm1.showSoftInput(et, 0)
-                }
-            },
-            null
-        ))
-
+        fabRef = fab
         val flp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END)
         flp.topMargin = Ui.dp(this, 6)
         flp.rightMargin = Ui.dp(this, 6)
         area.addView(fab, flp)
         if (panelHidden) {
-            sv.visibility = View.GONE
+            panel.visibility = View.GONE
             fab.visibility = View.VISIBLE
         }
 
-        root.addView(area, LinearLayout.LayoutParams(0, MATCH, 1f))
-        root.addView(sv, LinearLayout.LayoutParams(Ui.dp(this, 128), MATCH))
+        val kbBtn = sideButton("KB") {
+            typeBar.visibility = if (typeBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+        }
+        val klp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START)
+        klp.topMargin = Ui.dp(this, 6)
+        klp.leftMargin = Ui.dp(this, 6)
+        area.addView(kbBtn, klp)
+
+        if (land) {
+            root.addView(area, LinearLayout.LayoutParams(0, MATCH, 1f))
+            root.addView(panel, LinearLayout.LayoutParams(Ui.dp(this, 128), MATCH))
+        } else {
+            root.addView(area, LinearLayout.LayoutParams(MATCH, 0, 1f))
+            root.addView(panel, LinearLayout.LayoutParams(MATCH, WRAP))
+        }
 
         overlay.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
         overlay.visibility = View.VISIBLE
