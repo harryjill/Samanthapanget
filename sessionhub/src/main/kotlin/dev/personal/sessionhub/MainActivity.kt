@@ -437,6 +437,14 @@ class MainActivity : Activity() {
         c4.addView(row4, LinearLayout.LayoutParams(MATCH, WRAP))
         col.addView(c4, cardParams())
 
+        val cRb = Ui.card(this)
+        cRb.addView(Ui.text(this, "Roblox recovery", 16f, Ui.TEXT, true))
+        cRb.addView(Ui.text(this, "Rejoin target (game link or place ID) for each device, scheduled rejoin and unchanged-screen recovery.", 13f, Ui.MUTED))
+        cRb.addView(buttonRow(
+            Ui.button(this, "Open Roblox recovery", true) { mgr.roblox.showScreen(this) }
+        ))
+        col.addView(cRb, cardParams())
+
         val c5 = Ui.card(this)
         c5.addView(Ui.text(this, "Settings", 16f, Ui.TEXT, true))
         val sw = Switch(this)
