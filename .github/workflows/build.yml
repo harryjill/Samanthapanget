@@ -89,6 +89,21 @@ jobs:
           grep -q 'sessionhub_device_' "$F"
           grep -n 'sessionhub_device_' "$F"
 
+      - name: Patch engine so activity-alias launches the real target class
+        run: |
+          F=blackbox/Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/PackageManagerCompat.java
+          test "$(grep -c 'ActivityInfo ai = new ActivityInfo(a.info);' "$F")" = "1"
+          cat > "$GITHUB_WORKSPACE/alias-patch.txt" <<'EOF'
+                  // SessionHub: an activity-alias has no class; run its real target (like Android does).
+                  if (ai.targetActivity != null && !ai.targetActivity.equals(ai.name)) {
+                      android.util.Log.w("SessionHub", "alias " + ai.name + " -> " + ai.targetActivity);
+                      ai.name = ai.targetActivity;
+                  }
+          EOF
+          sed -i '/ActivityInfo ai = new ActivityInfo(a.info);/r '"$GITHUB_WORKSPACE/alias-patch.txt" "$F"
+          grep -q 'SessionHub: an activity-alias' "$F"
+          grep -n 'SessionHub: an activity-alias' "$F"
+
       - name: Add SessionHub module and JitPack repository
         run: |
           cp -r sessionhub blackbox/sessionhub
