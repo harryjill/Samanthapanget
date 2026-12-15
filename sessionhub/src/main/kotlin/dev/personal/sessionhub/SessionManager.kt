@@ -146,6 +146,40 @@ class SessionManager(private val app: Context) {
             prefs.edit().putInt("min_free_mb", v.coerceIn(0, 4000)).apply()
         }
 
+    /** Per-device identity shown to the apps inside a session: Triple(brand, manufacturer, model). Blank = real phone. */
+    fun deviceInfo(index: Int): Triple<String, String, String> = Triple(
+        prefs.getString("dev_brand_$index", "") ?: "",
+        prefs.getString("dev_mfr_$index", "") ?: "",
+        prefs.getString("dev_model_$index", "") ?: ""
+    )
+
+    /** Saves the values and writes the file that the patched engine reads when a clone process starts. */
+    fun setDeviceInfo(index: Int, brand0: String, mfr0: String, model0: String) {
+        val brand = brand0.replace('\n', ' ').replace('=', ' ').trim().take(40)
+        val mfr = mfr0.replace('\n', ' ').replace('=', ' ').trim().take(40)
+        val model = model0.replace('\n', ' ').replace('=', ' ').trim().take(40)
+        prefs.edit()
+            .putString("dev_brand_$index", brand)
+            .putString("dev_mfr_$index", mfr)
+            .putString("dev_model_$index", model)
+            .apply()
+        val f = File(app.filesDir, "sessionhub_device_$index.txt")
+        try {
+            if (brand.isEmpty() && mfr.isEmpty() && model.isEmpty()) {
+                f.delete()
+            } else {
+                val sb = StringBuilder()
+                if (brand.isNotEmpty()) sb.append("BRAND=").append(brand).append('\n')
+                if (mfr.isNotEmpty()) sb.append("MANUFACTURER=").append(mfr).append('\n')
+                if (model.isNotEmpty()) sb.append("MODEL=").append(model).append('\n')
+                f.writeText(sb.toString())
+            }
+            Log.i("SessionHub", "device info saved for session ${index + 1} (brand=${brand.isNotEmpty()} mfr=${mfr.isNotEmpty()} model=${model.isNotEmpty()})")
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "device info save failed: $t")
+        }
+    }
+
     var fps: Int
         get() = prefs.getInt("fps", 4).coerceIn(1, 15)
         set(v) {
