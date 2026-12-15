@@ -30,6 +30,11 @@ class SessionHubApp : Application() {
         } catch (e: Throwable) {
             Log.e("SessionHub", "engine create failed", e)
         }
+        try {
+            PasteBridge.registerInClone(this)
+        } catch (e: Throwable) {
+            Log.w("SessionHub", "paste bridge failed: $e")
+        }
     }
 
     override fun onTrimMemory(level: Int) {
