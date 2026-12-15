@@ -13,6 +13,9 @@ class SessionHubApp : Application() {
         try {
             BlackBoxCore.get().doAttachBaseContext(base, object : ClientConfiguration() {
                 override fun getHostPackageName(): String = base.packageName
+
+                // No splash on the host screen: the clone app must open only inside the device.
+                override fun isEnableLauncherActivity(): Boolean = false
             })
         } catch (e: Exception) {
             Log.e("SessionHub", "engine attach failed", e)
