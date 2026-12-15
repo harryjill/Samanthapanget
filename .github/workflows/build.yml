@@ -52,6 +52,43 @@ jobs:
           echo "allowEmbedded added to $N activities"
           test "$N" -gt 0
 
+      - name: Patch engine to apply per-device Brand/Manufacturer/Model
+        run: |
+          F=blackbox/Bcore/src/main/java/top/niunaijun/blackbox/app/BActivityThread.java
+          test "$(grep -c 'VirtualRuntime.setupRuntime(processName, applicationInfo);' "$F")" = "1"
+          cat > "$GITHUB_WORKSPACE/device-info-patch.txt" <<'EOF'
+                  // SessionHub: apply per-device Brand/Manufacturer/Model (file written by the SessionHub app).
+                  try {
+                      java.io.File shF = new java.io.File(BlackBoxCore.getContext().getFilesDir(), "sessionhub_device_" + getUserId() + ".txt");
+                      if (shF.exists()) {
+                          java.io.BufferedReader shR = new java.io.BufferedReader(new java.io.FileReader(shF));
+                          String shLine;
+                          while ((shLine = shR.readLine()) != null) {
+                              int shEq = shLine.indexOf('=');
+                              if (shEq <= 0) continue;
+                              String shK = shLine.substring(0, shEq).trim();
+                              String shV = shLine.substring(shEq + 1).trim();
+                              if (shV.length() == 0 || shV.length() > 40) continue;
+                              if (!shK.equals("BRAND") && !shK.equals("MANUFACTURER") && !shK.equals("MODEL")) continue;
+                              try {
+                                  java.lang.reflect.Field shFld = Build.class.getDeclaredField(shK);
+                                  shFld.setAccessible(true);
+                                  shFld.set(null, shV);
+                              } catch (Throwable shT) {
+                                  android.util.Log.w("SessionHub", "device info set failed " + shK + ": " + shT);
+                              }
+                          }
+                          shR.close();
+                          android.util.Log.w("SessionHub", "device info applied for user " + getUserId());
+                      }
+                  } catch (Throwable shE) {
+                      android.util.Log.w("SessionHub", "device info failed: " + shE);
+                  }
+          EOF
+          sed -i '/VirtualRuntime.setupRuntime(processName, applicationInfo);/r '"$GITHUB_WORKSPACE/device-info-patch.txt" "$F"
+          grep -q 'sessionhub_device_' "$F"
+          grep -n 'sessionhub_device_' "$F"
+
       - name: Add SessionHub module and JitPack repository
         run: |
           cp -r sessionhub blackbox/sessionhub
