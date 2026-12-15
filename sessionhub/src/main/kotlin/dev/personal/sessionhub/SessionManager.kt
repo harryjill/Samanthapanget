@@ -76,6 +76,9 @@ class SessionManager(private val app: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val frameThread = HandlerThread("SessionHub-frames").also { it.start() }
     private val frameHandler = Handler(frameThread.looper)
+    // Slow engine/binder calls (opening an app) run here, never on the UI thread.
+    private val workThread = HandlerThread("SessionHub-work").also { it.start() }
+    private val work = Handler(workThread.looper)
     private val cores = Runtime.getRuntime().availableProcessors()
 
     private var lastTicks = 0L
@@ -276,8 +279,27 @@ class SessionManager(private val app: Context) {
         }.start()
     }
 
-    /** Launches a package of this clone on the session's own virtual display. */
+    /** Launches a package of this clone on the session's own virtual display. Safe to call from any thread. */
     fun launchApp(s: Session, pkg: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { launchApp(s, pkg) }
+            return
+        }
+        try {
+            ensureDisplay(s)
+        } catch (t: Throwable) {
+            Log.e("SessionHub", "launch display failed", t)
+            s.error = "launch failed: ${why(t)}"
+            notifyChange()
+            return
+        }
+        val displayId = s.displayId
+        work.post { launchAppNow(s, pkg, displayId) }
+    }
+
+    /** Runs on the work thread: a slow startActivity can no longer freeze the UI (ANR). */
+    private fun launchAppNow(s: Session, pkg: String, displayId: Int) {
+        val t0 = SystemClock.elapsedRealtime()
         try {
             val guard = minFreeMb
             if (guard > 0) {
@@ -287,29 +309,37 @@ class SessionManager(private val app: Context) {
                 val free = mi.availMem / 1048576
                 if (mi.lowMemory || free < guard) {
                     Log.w("SessionHub", "session ${s.index + 1}: launch of $pkg blocked by memory guard, free=${free}M limit=${guard}M low=${mi.lowMemory}")
-                    s.error = "Low memory: ${free} MB free (limit $guard MB). Close another device first."
-                    notifyChange()
+                    main.post {
+                        s.error = "Low memory: ${free} MB free (limit $guard MB). Close another device first."
+                        notifyChange()
+                    }
                     return
                 }
             }
-            ensureDisplay(s)
             val intent = BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(pkg, s.userId)
             if (intent == null) {
-                s.error = "no launch intent for $pkg"
-                notifyChange()
+                main.post {
+                    s.error = "no launch intent for $pkg"
+                    notifyChange()
+                }
                 return
             }
-            intent.putExtra("sessionhub.display_id", s.displayId)
+            intent.putExtra("sessionhub.display_id", displayId)
             BlackBoxCore.get().startActivity(intent, s.userId)
-            s.launched.add(pkg)
-            s.error = null
-            if (s.state != State.RUNNING) s.startedAt = SystemClock.elapsedRealtime()
-            s.state = State.RUNNING
-            notifyChange()
+            Log.i("SessionHub", "session ${s.index + 1}: startActivity $pkg took ${SystemClock.elapsedRealtime() - t0}ms")
+            main.post {
+                s.launched.add(pkg)
+                s.error = null
+                if (s.state != State.RUNNING) s.startedAt = SystemClock.elapsedRealtime()
+                s.state = State.RUNNING
+                notifyChange()
+            }
         } catch (t: Throwable) {
             Log.e("SessionHub", "launch stack", t)
-            s.error = "launch failed: ${why(t)}"
-            notifyChange()
+            main.post {
+                s.error = "launch failed: ${why(t)}"
+                notifyChange()
+            }
         }
     }
 
