@@ -16,6 +16,121 @@ import java.util.concurrent.TimeUnit
  * Walang Context dito. Tumatanggap lang ng "input ..." at "am start ..." sa localhost, may token.
  * Kapag walang kumausap dito nang 5 minuto, kusa itong lumalabas.
  */
+private const val HELPER_VER = "2"
+
+/**
+ * Direktang nag-iinject ng touch/key sa isang display (parehong paraan ng scrcpy), kaya hindi na
+ * kailangang mag-spawn ng bagong `input` process sa bawat tap. Kapag pumalya, ang helper ay babalik
+ * sa dating paraan (ProcessBuilder), kaya hindi ito nakakasira.
+ */
+private object Injector {
+    private var im: Any? = null
+    private var inject: java.lang.reflect.Method? = null
+    private var setDisplay: java.lang.reflect.Method? = null
+    @Volatile private var broken = false
+
+    @Synchronized
+    private fun init(): Boolean {
+        if (broken) return false
+        if (inject != null) return true
+        return try {
+            val c = Class.forName("android.hardware.input.InputManager")
+            im = c.getMethod("getInstance").invoke(null)
+            inject = c.getMethod(
+                "injectInputEvent",
+                android.view.InputEvent::class.java,
+                Int::class.javaPrimitiveType
+            )
+            setDisplay = android.view.InputEvent::class.java.getMethod(
+                "setDisplayId",
+                Int::class.javaPrimitiveType
+            )
+            true
+        } catch (t: Throwable) {
+            broken = true
+            false
+        }
+    }
+
+    private fun send(ev: android.view.InputEvent, display: Int) {
+        setDisplay!!.invoke(ev, display)
+        inject!!.invoke(im, ev, 0)
+    }
+
+    private fun touch(action: Int, down: Long, x: Float, y: Float, display: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val p = if (action == android.view.MotionEvent.ACTION_UP) 0f else 1f
+        val ev = android.view.MotionEvent.obtain(down, now, action, x, y, p, 1f, 0, 1f, 1f, 0, 0)
+        ev.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+        try {
+            send(ev, display)
+        } finally {
+            ev.recycle()
+        }
+    }
+
+    private fun key(code: Int, action: Int, display: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val ev = android.view.KeyEvent(
+            now, now, action, code, 0, 0,
+            android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
+            android.view.InputDevice.SOURCE_KEYBOARD
+        )
+        send(ev, display)
+    }
+
+    /** Returns "" if handled, or null if it is not a command we handle (or injection failed). */
+    fun tryRun(parts: List<String>): String? {
+        // input -d <display> tap x y | swipe x1 y1 x2 y2 ms | keyevent code
+        val display = parts.getOrNull(2)?.toIntOrNull() ?: return null
+        if (!init()) return null
+        return try {
+            when (parts[3]) {
+                "tap" -> {
+                    if (parts.size != 6) return null
+                    val x = parts[4].toFloat()
+                    val y = parts[5].toFloat()
+                    val down = android.os.SystemClock.uptimeMillis()
+                    touch(android.view.MotionEvent.ACTION_DOWN, down, x, y, display)
+                    Thread.sleep(15L)
+                    touch(android.view.MotionEvent.ACTION_UP, down, x, y, display)
+                    ""
+                }
+                "swipe" -> {
+                    if (parts.size != 9) return null
+                    val x1 = parts[4].toFloat()
+                    val y1 = parts[5].toFloat()
+                    val x2 = parts[6].toFloat()
+                    val y2 = parts[7].toFloat()
+                    val ms = parts[8].toLong().coerceIn(30L, 3000L)
+                    val steps = (ms / 16L).toInt().coerceIn(2, 60)
+                    val pause = ms / steps
+                    val down = android.os.SystemClock.uptimeMillis()
+                    touch(android.view.MotionEvent.ACTION_DOWN, down, x1, y1, display)
+                    for (i in 1 until steps) {
+                        Thread.sleep(pause)
+                        val f = i.toFloat() / steps
+                        touch(android.view.MotionEvent.ACTION_MOVE, down, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, display)
+                    }
+                    Thread.sleep(pause)
+                    touch(android.view.MotionEvent.ACTION_UP, down, x2, y2, display)
+                    ""
+                }
+                "keyevent" -> {
+                    if (parts.size != 5) return null
+                    val code = parts[4].toIntOrNull() ?: return null
+                    key(code, android.view.KeyEvent.ACTION_DOWN, display)
+                    key(code, android.view.KeyEvent.ACTION_UP, display)
+                    ""
+                }
+                else -> null
+            }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+}
+
 object HelperMain {
     @Volatile private var lastSeen = System.currentTimeMillis()
 
@@ -75,6 +190,7 @@ object HelperMain {
 
     private fun run(cmd: String): String {
         if (cmd == "ping") return "pong"
+        if (cmd == "ver") return HELPER_VER
         if (cmd == "quit") {
             Thread {
                 try {
@@ -91,6 +207,10 @@ object HelperMain {
         if (!allowed) return "ERR not allowed"
         for (p in parts) {
             if (p.any { it in BAD }) return "ERR bad char"
+        }
+        if (parts.size >= 5 && parts[0] == "input" && parts[1] == "-d") {
+            val fast = Injector.tryRun(parts)
+            if (fast != null) return fast
         }
         return try {
             val pb = ProcessBuilder(parts)
@@ -152,8 +272,16 @@ object Helper {
      */
     fun ensure(app: Context, shell: (String) -> String): Boolean {
         if (ping(app)) {
-            Log.i("SessionHub", "helper: reused the running helper")
-            return true
+            if (call(app, "ver", 2000) == HELPER_VER) {
+                Log.i("SessionHub", "helper: reused the running helper")
+                return true
+            }
+            Log.i("SessionHub", "helper: old version running, restarting it")
+            quit(app)
+            try {
+                Thread.sleep(700L)
+            } catch (e: InterruptedException) {
+            }
         }
         val port = 40000 + SecureRandom().nextInt(20000)
         val bytes = ByteArray(16)
