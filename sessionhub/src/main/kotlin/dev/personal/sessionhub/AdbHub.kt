@@ -513,6 +513,8 @@ object AdbHub {
 
     // ---------- input ----------
 
+    private const val MAX_TYPE_CHARS = 2000
+
     fun tap(display: Int, x: Int, y: Int) = input("input -d $display tap $x $y")
 
     fun swipe(display: Int, x1: Int, y1: Int, x2: Int, y2: Int, ms: Long) =
@@ -528,7 +530,11 @@ object AdbHub {
      * Newline = Enter, tab = Tab, ang ibang char na hindi ASCII ay nilalaktawan.
      * Hindi nilo-log ang laman ng teksto.
      */
-    fun typeText(display: Int, text: String) {
+    fun typeText(display: Int, text0: String) {
+        val text = if (text0.length > MAX_TYPE_CHARS) {
+            Log.i("SessionHub", "text: too long (${text0.length}), cut to $MAX_TYPE_CHARS chars")
+            text0.take(MAX_TYPE_CHARS)
+        } else text0
         val sb = StringBuilder()
         for (ch in text) {
             when {
@@ -544,7 +550,7 @@ object AdbHub {
                 }
                 ch.code in 32..126 -> {
                     sb.append(ch)
-                    if (sb.length >= 40) {
+                    if (sb.length >= 100) {
                         sendChunk(display, sb.toString())
                         sb.setLength(0)
                     }
@@ -628,45 +634,62 @@ object AdbHub {
         Log.i("SessionHub", "$via: $kind output: " + o.take(120))
     }
 
+    private val pendingInput = java.util.concurrent.atomic.AtomicInteger(0)
+    private val inputFails = java.util.concurrent.atomic.AtomicInteger(0)
+
     private fun input(cmd: String) {
         if (state != AdbState.CONNECTED) return
+        val isText = cmd.contains(" text ")
+        // Stale taps/swipes are dropped when the queue is backed up, so it never piles up behind a slow command.
+        if (!isText && pendingInput.get() > 12) return
         val app0 = appCtx
+        pendingInput.incrementAndGet()
         io.execute {
-            if (rootMode) {
-                if (app0 != null && Helper.alive) {
-                    val r = Helper.call(app0, cmd)
-                    if (r != null && !r.startsWith("ERR")) {
-                        logInputOut("helper", cmd, r)
-                        return@execute
-                    }
-                }
-                try {
-                    logInputOut("root", cmd, runRoot(cmd))
-                } catch (t: Throwable) {
-                    Log.i("SessionHub", "root: input failed: $t")
-                }
-                return@execute
+            try {
+                inputNow(cmd, app0)
+            } finally {
+                pendingInput.decrementAndGet()
             }
+        }
+    }
+
+    private fun inputNow(cmd: String, app0: Context?) {
+        if (rootMode) {
             if (app0 != null && Helper.alive) {
-                val r = Helper.call(app0, cmd)
+                val r = Helper.call(app0, cmd, 4000)
                 if (r != null && !r.startsWith("ERR")) {
                     logInputOut("helper", cmd, r)
-                    return@execute
+                    return
                 }
-                Log.i("SessionHub", "helper: input failed ($r), trying adb")
             }
-            val m = instance
-            if (m == null) return@execute
             try {
-                logInputOut("adb", cmd, runShell(m, cmd))
+                logInputOut("root", cmd, runRoot(cmd, 4000L))
             } catch (t: Throwable) {
-                Log.i("SessionHub", "adb: input failed: $t")
-                if (Helper.alive) {
-                    message = "adb lost, helper active: ${t.message}"
-                } else {
-                    state = AdbState.DISCONNECTED
-                    message = "Connection lost: ${t.message}"
-                }
+                Log.i("SessionHub", "root: input failed: $t")
+            }
+            return
+        }
+        if (app0 != null && Helper.alive) {
+            val r = Helper.call(app0, cmd, 4000)
+            if (r != null && !r.startsWith("ERR")) {
+                inputFails.set(0)
+                logInputOut("helper", cmd, r)
+                return
+            }
+            Log.i("SessionHub", "helper: input failed ($r), trying adb")
+        }
+        val m = instance ?: return
+        try {
+            logInputOut("adb", cmd, runShell(m, cmd, 3000L))
+            inputFails.set(0)
+        } catch (t: Throwable) {
+            Log.i("SessionHub", "adb: input failed: $t")
+            if (Helper.alive) {
+                message = "adb lost, helper active: ${t.message}"
+            } else if (inputFails.incrementAndGet() >= 3) {
+                // one slow command is not a lost connection; only 3 failures in a row are
+                state = AdbState.DISCONNECTED
+                message = "Connection lost: ${t.message}"
             }
         }
     }
