@@ -25,7 +25,11 @@ class SessionHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        BlackBoxCore.get().doCreate()
+        try {
+            BlackBoxCore.get().doCreate()
+        } catch (e: Throwable) {
+            Log.e("SessionHub", "engine create failed", e)
+        }
     }
 
     override fun onTrimMemory(level: Int) {
