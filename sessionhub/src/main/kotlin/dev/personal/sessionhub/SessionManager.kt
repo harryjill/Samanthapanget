@@ -129,6 +129,20 @@ class SessionManager(private val app: Context) {
             prefs.edit().putBoolean("auto_recover", v).apply()
         }
 
+    /** Frame rate of the full (big) view. */
+    var fullFps: Int
+        get() = prefs.getInt("full_fps", 15).coerceIn(5, 30)
+        set(v) {
+            prefs.edit().putInt("full_fps", v.coerceIn(5, 30)).apply()
+        }
+
+    /** Memory guard: do not open an app when free RAM is below this many MB (0 = off). */
+    var minFreeMb: Int
+        get() = prefs.getInt("min_free_mb", 800).coerceIn(0, 4000)
+        set(v) {
+            prefs.edit().putInt("min_free_mb", v.coerceIn(0, 4000)).apply()
+        }
+
     var fps: Int
         get() = prefs.getInt("fps", 4).coerceIn(1, 15)
         set(v) {
@@ -265,6 +279,19 @@ class SessionManager(private val app: Context) {
     /** Launches a package of this clone on the session's own virtual display. */
     fun launchApp(s: Session, pkg: String) {
         try {
+            val guard = minFreeMb
+            if (guard > 0) {
+                val am = app.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val mi = ActivityManager.MemoryInfo()
+                am.getMemoryInfo(mi)
+                val free = mi.availMem / 1048576
+                if (mi.lowMemory || free < guard) {
+                    Log.w("SessionHub", "session ${s.index + 1}: launch of $pkg blocked by memory guard, free=${free}M limit=${guard}M low=${mi.lowMemory}")
+                    s.error = "Low memory: ${free} MB free (limit $guard MB). Close another device first."
+                    notifyChange()
+                    return
+                }
+            }
             ensureDisplay(s)
             val intent = BlackBoxCore.getBPackageManager().getLaunchIntentForPackage(pkg, s.userId)
             if (intent == null) {
@@ -275,6 +302,7 @@ class SessionManager(private val app: Context) {
             intent.putExtra("sessionhub.display_id", s.displayId)
             BlackBoxCore.get().startActivity(intent, s.userId)
             s.launched.add(pkg)
+            s.error = null
             if (s.state != State.RUNNING) s.startedAt = SystemClock.elapsedRealtime()
             s.state = State.RUNNING
             notifyChange()
@@ -458,7 +486,7 @@ class SessionManager(private val app: Context) {
         } ?: return
         try {
             val now = SystemClock.elapsedRealtime()
-            val interval = if (s.fullView != null) 66L else 1000L / fps
+            val interval = if (s.fullView != null) 1000L / fullFps else 1000L / fps
             if (now - s.lastFrameAt < interval) return
             s.lastFrameAt = now
 
@@ -654,7 +682,8 @@ class SessionManager(private val app: Context) {
                         "SessionHubHB",
                         "hb pid=${android.os.Process.myPid()} adb=${AdbHub.state} " +
                             "avail=${mi.availMem / 1048576}M low=${mi.lowMemory} thr=${mi.threshold / 1048576}M " +
-                            "procs=${mine.size} pss=${pssKb / 1024}M [${parts.joinToString(" ")}] running=${running()}"
+                            "procs=${mine.size} pss=${pssKb / 1024}M [${parts.joinToString(" ")}] running=${running()} " +
+                            "frameAge=[${sessions.filter { it.state == State.RUNNING }.joinToString(" ") { "${it.index + 1}:${(SystemClock.elapsedRealtime() - it.lastFrameAt) / 1000}s" }}]"
                     )
                     checkRecovery(
                         mine.filter { Regex(":p\\d+$").containsMatchIn(it.processName) }.map { it.pid }.toSet()
