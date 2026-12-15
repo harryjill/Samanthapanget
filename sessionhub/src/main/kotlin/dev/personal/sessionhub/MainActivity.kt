@@ -636,7 +636,7 @@ class MainActivity : Activity() {
             slp.topMargin = Ui.dp(ctx, 4)
             root.addView(status, slp)
 
-            root.setOnClickListener { openFull(s.index, true) }
+            root.setOnClickListener { openFull(s.index) }
             refresh()
         }
 
@@ -665,7 +665,7 @@ class MainActivity : Activity() {
         m.add(0, 5, 0, "Diagnostics")
         pm.setOnMenuItemClickListener { item ->
             when (item.itemId) {
-                1 -> openFull(s.index, true)
+                1 -> openFull(s.index)
                 2 -> showHome(s)
                 3 -> if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
                 4 -> mgr.restart(s)
@@ -1121,8 +1121,8 @@ class MainActivity : Activity() {
 
     private fun sideButton(label: String, filled: Boolean = false, onClick: () -> Unit): Button {
         val b = Ui.button(this, label, filled, onClick)
-        b.textSize = 12f
-        b.setPadding(Ui.dp(this, 2), Ui.dp(this, 9), Ui.dp(this, 2), Ui.dp(this, 9))
+        b.textSize = 11f
+        b.setPadding(Ui.dp(this, 1), Ui.dp(this, 8), Ui.dp(this, 1), Ui.dp(this, 8))
         return b
     }
 
@@ -1177,70 +1177,21 @@ class MainActivity : Activity() {
         val side = LinearLayout(this)
         side.orientation = LinearLayout.VERTICAL
         side.setBackgroundColor(Ui.SURFACE)
-        side.setPadding(Ui.dp(this, 5), Ui.dp(this, 5), Ui.dp(this, 5), Ui.dp(this, 5))
-        fun sp(): LinearLayout.LayoutParams {
-            val l = LinearLayout.LayoutParams(MATCH, WRAP)
-            l.topMargin = Ui.dp(this, 4)
-            return l
-        }
-        fun pair(x: Button, y: Button): LinearLayout {
+        side.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4))
+        fun pair(x: Button, y: Button?): LinearLayout {
             val r = LinearLayout(this)
             r.orientation = LinearLayout.HORIZONTAL
             val l1 = LinearLayout.LayoutParams(0, WRAP, 1f)
             l1.rightMargin = Ui.dp(this, 2)
+            r.addView(x, l1)
             val l2 = LinearLayout.LayoutParams(0, WRAP, 1f)
             l2.leftMargin = Ui.dp(this, 2)
-            r.addView(x, l1)
-            r.addView(y, l2)
+            if (y != null) r.addView(y, l2) else r.addView(View(this), l2)
+            val rl = LinearLayout.LayoutParams(MATCH, WRAP)
+            rl.topMargin = Ui.dp(this, 3)
+            r.layoutParams = rl
             return r
         }
-
-        side.addView(sideButton("< Dash") {
-            closeFull()
-            show(0)
-        }, sp())
-        side.addView(sideButton("Apps") { showHome(s) }, sp())
-        val toggle = sideButton("Start", true) {
-            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
-        }
-        fullToggle = toggle
-        side.addView(toggle, sp())
-        side.addView(sideButton("Restart") { mgr.restart(s) }, sp())
-        side.addView(sideButton(if (s.landscape) "Portrait" else "Landscape") {
-            mgr.rotate(s)
-            ui.postDelayed({
-                if (fullIndex == index) openFull(index)
-            }, 700L)
-        }, sp())
-        side.addView(pair(
-            sideButton("-") { zoomBy(1f / 1.5f) },
-            sideButton("+") { zoomBy(1.5f) }
-        ), sp())
-        side.addView(sideButton("Zoom 1x") { zoomReset() }, sp())
-        side.addView(pair(
-            sideButton("Back") {
-                for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
-            },
-            sideButton("Home") {
-                for (t in targetsFor(s)) mgr.launchHome(t)
-            }
-        ), sp())
-        side.addView(pair(
-            sideButton("Vol -") { volume(false) },
-            sideButton("Vol +") { volume(true) }
-        ), sp())
-        side.addView(sideButton("Keyboard") {
-            if (typeBar.visibility == View.VISIBLE) {
-                typeBar.visibility = View.GONE
-                val imm0 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                imm0.hideSoftInputFromWindow(overlay.windowToken, 0)
-            } else {
-                typeBar.visibility = View.VISIBLE
-                et?.requestFocus()
-                val imm1 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                if (et != null) imm1.showSoftInput(et, 0)
-            }
-        }, sp())
 
         val sv = ScrollView(this)
         sv.setBackgroundColor(Ui.SURFACE)
@@ -1252,12 +1203,61 @@ class MainActivity : Activity() {
             applyZoom()
         }
         fab.visibility = View.GONE
-        side.addView(sideButton("Hide") {
-            panelHidden = true
-            sv.visibility = View.GONE
-            fab.visibility = View.VISIBLE
-            fab.postDelayed({ applyZoom() }, 50L)
-        }, sp())
+
+        val toggle = sideButton("Start", true) {
+            if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
+        }
+        fullToggle = toggle
+
+        side.addView(pair(
+            sideButton("< Dash") {
+                closeFull()
+                show(0)
+            },
+            sideButton("Apps") { showHome(s) }
+        ))
+        side.addView(pair(toggle, sideButton("Restart") { mgr.restart(s) }))
+        side.addView(pair(
+            sideButton("-") { zoomBy(1f / 1.5f) },
+            sideButton("+") { zoomBy(1.5f) }
+        ))
+        side.addView(pair(
+            sideButton("1x") { zoomReset() },
+            sideButton("Hide") {
+                panelHidden = true
+                sv.visibility = View.GONE
+                fab.visibility = View.VISIBLE
+                fab.postDelayed({ applyZoom() }, 50L)
+            }
+        ))
+        side.addView(pair(
+            sideButton("Back") {
+                for (t in targetsFor(s)) AdbHub.key(t.displayId, 4)
+            },
+            sideButton("Home") {
+                for (t in targetsFor(s)) mgr.launchHome(t)
+            }
+        ))
+        side.addView(pair(
+            sideButton("Vol -") { volume(false) },
+            sideButton("Vol +") { volume(true) }
+        ))
+        side.addView(pair(
+            sideButton("Keyboard") {
+                if (typeBar.visibility == View.VISIBLE) {
+                    typeBar.visibility = View.GONE
+                    val imm0 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                    imm0.hideSoftInputFromWindow(overlay.windowToken, 0)
+                } else {
+                    typeBar.visibility = View.VISIBLE
+                    et?.requestFocus()
+                    val imm1 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                    if (et != null) imm1.showSoftInput(et, 0)
+                }
+            },
+            null
+        ))
+
         val flp = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END)
         flp.topMargin = Ui.dp(this, 6)
         flp.rightMargin = Ui.dp(this, 6)
@@ -1268,11 +1268,48 @@ class MainActivity : Activity() {
         }
 
         root.addView(area, LinearLayout.LayoutParams(0, MATCH, 1f))
-        root.addView(sv, LinearLayout.LayoutParams(Ui.dp(this, 84), MATCH))
+        root.addView(sv, LinearLayout.LayoutParams(Ui.dp(this, 128), MATCH))
 
         overlay.addView(root, FrameLayout.LayoutParams(MATCH, MATCH))
         overlay.visibility = View.VISIBLE
         refreshAll()
+        startOrientProbe(index)
+    }
+
+    private var probeLast = ""
+    private var probeRun: Runnable? = null
+
+    /**
+     * Pang-diagnose lang (walang binabago sa laro): tuwing 30 s habang bukas ang full view,
+     * binabasa ang mga linya ng `dumpsys activity activities` na may orientation/ResumedActivity
+     * at nilalagay sa log na "orient probe". Para makita kung ano talaga ang hinihiling ng laro.
+     */
+    private fun startOrientProbe(index: Int) {
+        probeRun?.let { ui.removeCallbacks(it) }
+        val r = object : Runnable {
+            override fun run() {
+                if (fullIndex != index) return
+                if (AdbHub.state == AdbState.CONNECTED) {
+                    Thread {
+                        val out = try {
+                            AdbHub.execBlocking("dumpsys activity activities | grep -i -E 'rientation|ResumedActivity'")
+                        } catch (t: Throwable) {
+                            null
+                        }
+                        if (out != null) {
+                            val txt = out.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(14).joinToString(" | ")
+                            if (txt != probeLast) {
+                                probeLast = txt
+                                android.util.Log.i("SessionHub", "orient probe: " + txt.take(900))
+                            }
+                        }
+                    }.start()
+                }
+                ui.postDelayed(this, 30000L)
+            }
+        }
+        probeRun = r
+        ui.postDelayed(r, 6000L)
     }
 
     private fun closeFull() {
