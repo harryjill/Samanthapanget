@@ -6,7 +6,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.util.Log
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -73,9 +77,56 @@ object PasteBridge {
         try {
             app.registerReceiver(r, IntentFilter(ACTION_ACK), Context.RECEIVER_NOT_EXPORTED)
             Log.i("SessionHub", "paste: ack receiver ready in ${processName()}")
+            startAckServer(app.packageName)
         } catch (t: Throwable) {
             hostRegistered = false
             Log.w("SessionHub", "paste: ack register failed: $t")
+        }
+    }
+
+    private fun sockName(pkg: String) = "sessionhub.ack.$pkg"
+
+    /** Ikalawang daan ng ACK: abstract unix socket (hindi dumadaan sa broadcast na maaaring harangin ng engine). */
+    private fun startAckServer(pkg: String) {
+        Thread {
+            try {
+                val server = LocalServerSocket(sockName(pkg))
+                Log.i("SessionHub", "paste: ack socket ready")
+                while (true) {
+                    val c = server.accept()
+                    try {
+                        val line = c.inputStream.bufferedReader().readLine() ?: ""
+                        val p = line.split("|", limit = 4)
+                        if (p.size >= 3) {
+                            val seq = p[0].toLongOrNull()
+                            if (seq != null) {
+                                results[seq] = Ack(p[1] == "1", p[2] == "1", if (p.size > 3) p[3] else "")
+                                waiting[seq]?.countDown()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                    } finally {
+                        try { c.close() } catch (t: Throwable) { }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w("SessionHub", "paste: ack socket failed: $t")
+            }
+        }.apply { isDaemon = true; name = "paste-ack" }.start()
+    }
+
+    private fun sendAckSocket(pkg: String, seq: Long, res: Res): Boolean {
+        return try {
+            val ls = LocalSocket()
+            ls.connect(LocalSocketAddress(sockName(pkg), LocalSocketAddress.Namespace.ABSTRACT))
+            val info = res.info.replace('\n', ' ').replace('|', '/').take(200)
+            ls.outputStream.write("$seq|${if (res.ok) 1 else 0}|${if (res.reachable) 1 else 0}|$info\n".toByteArray())
+            ls.outputStream.flush()
+            ls.close()
+            true
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "paste: ack socket send failed: $t")
+            false
         }
     }
 
@@ -138,7 +189,8 @@ object PasteBridge {
                 }
                 Log.i("SessionHub", "paste: user $me process=$proc op=$op -> ${if (res.ok) "ok" else "FAIL"} ${res.info}")
                 if (seq >= 0L) {
-                    try {
+                    val viaSock = sendAckSocket(app.packageName, seq, res)
+                    if (!viaSock) try {
                         val a = Intent(ACTION_ACK)
                         a.setPackage(app.packageName)
                         a.putExtra("seq", seq)
@@ -182,6 +234,21 @@ object PasteBridge {
         return best
     }
 
+    private fun rootViews(act: Activity): List<View> {
+        val out = ArrayList<View>()
+        act.window?.decorView?.let { out.add(it) }
+        try {
+            val cls = Class.forName("android.view.WindowManagerGlobal")
+            val g = cls.getMethod("getInstance").invoke(null)
+            val f = cls.getDeclaredField("mViews")
+            f.isAccessible = true
+            val l = f.get(g) as? List<*>
+            if (l != null) for (v in l) if (v is View && !out.contains(v)) out.add(v)
+        } catch (t: Throwable) {
+        }
+        return out
+    }
+
     private fun findEditor(act: Activity): View? {
         val cf = act.currentFocus
         if (cf != null && cf.onCheckIsTextEditor()) return cf
@@ -194,24 +261,50 @@ object PasteBridge {
             if (v != null && v.onCheckIsTextEditor()) return v
         } catch (t: Throwable) {
         }
-        // huling paraan: hanapin sa view tree ang editor na may focus
-        val root = act.window?.decorView ?: return null
-        return scan(root)
+        val roots = rootViews(act)
+        for (r in roots) scan(r, true)?.let { return it }
+        for (r in roots) scan(r, false)?.let { return it }
+        return null
     }
 
-    private fun scan(v: View): View? {
-        if (v.isFocused && v.onCheckIsTextEditor()) return v
+    private fun scan(v: View, needFocus: Boolean): View? {
+        if (v.onCheckIsTextEditor() && (if (needFocus) v.isFocused else v.isShown)) return v
         if (v is ViewGroup) {
             for (k in 0 until v.childCount) {
-                scan(v.getChildAt(k))?.let { return it }
+                scan(v.getChildAt(k), needFocus)?.let { return it }
             }
         }
         return null
     }
 
+    private fun countEditors(v: View): Int {
+        var n = if (v.onCheckIsTextEditor()) 1 else 0
+        if (v is ViewGroup) for (k in 0 until v.childCount) n += countEditors(v.getChildAt(k))
+        return n
+    }
+
+    /** Maikling paglalarawan para sa log kapag walang makitang editor (walang laman ng teksto). */
+    private fun describe(act: Activity): String {
+        val roots = rootViews(act)
+        var editors = 0
+        for (r in roots) editors += countEditors(r)
+        val cf = act.currentFocus
+        return "focus=${cf?.javaClass?.simpleName ?: "none"} roots=${roots.size} editors=$editors"
+    }
+
+    /** Kapag walang editor view: ipadala bilang key events sa activity (parang hardware keyboard). */
+    private fun typeAsKeys(act: Activity, text: String): Res {
+        val map = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
+        val evs = map.getEvents(text.toCharArray()) ?: return Res(false, true, "no key events for text; ${describe(act)}")
+        var handled = 0
+        for (e in evs) if (act.dispatchKeyEvent(e)) handled++
+        val ok = evs.isNotEmpty() && handled == evs.size
+        return Res(ok, true, "key events to ${act.javaClass.simpleName}: handled $handled/${evs.size}; ${describe(act)}")
+    }
+
     private fun paste(text: String): Res {
         val act = topActivity() ?: return Res(false, false, "no active activity in this process")
-        val v = findEditor(act) ?: return Res(false, true, "no focused text field in ${act.javaClass.simpleName}")
+        val v = findEditor(act) ?: return typeAsKeys(act, text)
         if (v is EditText) {
             val ed = v.text
             val a = v.selectionStart.coerceAtLeast(0)
@@ -228,7 +321,17 @@ object PasteBridge {
     private fun pressKey(code: Int, times: Int): Res {
         if (code < 0) return Res(false, true, "bad key code")
         val act = topActivity() ?: return Res(false, false, "no active activity in this process")
-        val v = findEditor(act) ?: return Res(false, true, "no focused text field in ${act.javaClass.simpleName}")
+        val v = findEditor(act) ?: run {
+            var okAll = true
+            var n = 0
+            for (i in 0 until times) {
+                val d = act.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+                val u = act.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+                okAll = d && u && okAll
+                n++
+            }
+            return Res(okAll, true, "key $code x$n to ${act.javaClass.simpleName} handled=$okAll; ${describe(act)}")
+        }
         val ic = if (v is EditText) null else v.onCreateInputConnection(EditorInfo())
         if (v !is EditText && ic == null) {
             return Res(false, true, "view ${v.javaClass.simpleName} has no InputConnection")
