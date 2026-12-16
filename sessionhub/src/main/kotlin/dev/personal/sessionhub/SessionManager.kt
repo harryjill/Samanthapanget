@@ -733,7 +733,8 @@ class SessionManager(private val app: Context) {
 
     private fun keep(l: String): Boolean =
         l.contains("SessionHub") || l.contains("AndroidRuntime") ||
-            l.contains("FATAL") || l.contains("BlackBox")
+            l.contains("FATAL") || l.contains("BlackBox") ||
+            l.contains("Fatal signal") || l.contains(" libc ")
 
     private fun appendLog(line: String) {
         synchronized(logLock) {
@@ -940,9 +941,23 @@ class SessionManager(private val app: Context) {
         if (all.isEmpty()) {
             sb.append("\n(recorder file walang laman - baka hinaharang ang logcat)\n")
         } else {
-            val ev = all.filter { it.contains("SessionHub") && !it.contains("SessionHubHB") }.takeLast(70)
+            val quiet = { l: String ->
+                l.contains("adb: refresh called") || l.contains("adb: probe ok") ||
+                    l.contains("alias com.roblox") || l.contains("paste:") || l.contains("type:") ||
+                    l.contains("ime probe") || l.contains("orient probe")
+            }
+            val ev = all.filter { it.contains("SessionHub") && !it.contains("SessionHubHB") && !quiet(it) }.takeLast(60)
             sb.append("\n[B] EVENTS (adb, session, mem)\n")
             for (l in ev) sb.append(cut(l)).append("\n")
+            val typ = all.filter { it.contains("paste:") || it.contains("type:") || it.contains("display probe") || it.contains("first frame") || it.contains(": display id") }.takeLast(50)
+            sb.append("\n[F] TYPING / DISPLAY\n")
+            for (l in typ) sb.append(cut(l)).append("\n")
+            val ime = all.filter { it.contains("ime probe") }.takeLast(6)
+            sb.append("\n[G] IME PROBE\n")
+            for (l in ime) sb.append(l.take(400)).append("\n")
+            val nat = all.filter { it.contains("Fatal signal") || it.contains(" libc ") }.takeLast(12)
+            sb.append("\n[H] NATIVE CRASH\n")
+            for (l in nat) sb.append(cut(l)).append("\n")
             val hb = all.filter { it.contains("SessionHubHB") }.takeLast(25)
             sb.append("\n[C] HEARTBEAT (bawat 5s)\n")
             for (l in hb) sb.append(cut(l)).append("\n")
