@@ -32,6 +32,7 @@ class SessionHubApp : Application() {
         }
         try {
             PasteBridge.registerInClone(this)
+            PasteBridge.registerInHost(this)
         } catch (e: Throwable) {
             Log.w("SessionHub", "paste bridge failed: $e")
         }
