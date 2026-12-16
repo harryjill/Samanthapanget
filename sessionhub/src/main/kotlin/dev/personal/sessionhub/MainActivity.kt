@@ -1026,14 +1026,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendKeyAll(s: Session, code: Int, times: Int = 1) {
-        if (AdbHub.state != AdbState.CONNECTED) {
-            toast("Controls not connected. Dashboard > Connect controls.")
-            return
-        }
-        for (t in targetsFor(s)) {
-            if (t.displayId < 0) continue
-            for (i in 0 until times) AdbHub.key(t.displayId, code)
-        }
+        DeviceTyper.key(applicationContext, targetsFor(s), code, times) { m -> runOnUiThread { toast(m) } }
     }
 
     private fun keyCodeFor(c: Char): Int = when (c) {
@@ -1047,41 +1040,10 @@ class MainActivity : Activity() {
         else -> -1
     }
 
-    /** Nagta-type ng teksto sa naka-focus na field ng device (hindi nilo-log ang laman, haba lang). */
+    /** Nagta-type ng teksto sa naka-focus na field ng device (bridge muna, adb ang fallback). */
     private fun sendText(s: Session, txt: String) {
         if (txt.isEmpty()) return
-        if (AdbHub.state != AdbState.CONNECTED) {
-            toast("Controls not connected. Dashboard > Connect controls.")
-            return
-        }
-        var skipped = 0
-        for (c in txt) {
-            if (c != '\n' && c != '\t' && (c.code < 32 || c.code > 126)) skipped++
-        }
-        for (t in targetsFor(s)) {
-            if (t.displayId < 0) continue
-            if (txt.length > 60) {
-                AdbHub.typeText(t.displayId, txt)
-                continue
-            }
-            // Maikling teksto: keyevent bawat titik/numero (sumusunod sa display); ang iba ay `input text`.
-            val run = StringBuilder()
-            for (c in txt) {
-                val kc = keyCodeFor(c)
-                if (kc >= 0) {
-                    if (run.isNotEmpty()) {
-                        AdbHub.typeText(t.displayId, run.toString())
-                        run.setLength(0)
-                    }
-                    AdbHub.key(t.displayId, kc)
-                } else {
-                    run.append(c)
-                }
-            }
-            if (run.isNotEmpty()) AdbHub.typeText(t.displayId, run.toString())
-        }
-        android.util.Log.i("SessionHub", "text: sent ${txt.length} chars to session ${s.index + 1} (skipped $skipped non-ASCII)")
-        if (skipped > 0) toast("$skipped character(s) (emoji/accents) cannot be typed and were skipped.")
+        DeviceTyper.text(applicationContext, targetsFor(s), txt) { m -> runOnUiThread { toast(m) } }
     }
 
     private fun pasteToDevice(s: Session) {
@@ -1110,7 +1072,7 @@ class MainActivity : Activity() {
         et.textSize = 14f
         et.setSingleLine(true)
         et.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        et.imeOptions = EditorInfo.IME_ACTION_SEND
+        et.imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         et.background = Ui.round(this, Ui.SURFACE2, 10)
         et.setPadding(Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8))
         panel.addView(et, LinearLayout.LayoutParams(MATCH, WRAP))
@@ -1260,6 +1222,7 @@ class MainActivity : Activity() {
     }
 
     private var panelHidden = false
+    private var typeBarOn = false
 
     private fun sideButton(label: String, filled: Boolean = false, onClick: () -> Unit): Button {
         val b = Ui.button(this, label, filled, onClick)
@@ -1311,6 +1274,7 @@ class MainActivity : Activity() {
 
         var panelRef: View? = null
         var fabRef: Button? = null
+        var typeBarRef: LinearLayout? = null
 
         val toggle = sideButton("Start", true) {
             if (s.state == State.STOPPED) mgr.start(s) else mgr.stop(s)
@@ -1323,6 +1287,19 @@ class MainActivity : Activity() {
             show(0)
         })
         buttons.add(sideButton("Apps") { showHome(s) })
+        buttons.add(sideButton("Keyboard") {
+            typeBarOn = !typeBarOn
+            val tb = typeBarRef
+            tb?.visibility = if (typeBarOn) View.VISIBLE else View.GONE
+            val et = tb?.getChildAt(0) as? EditText
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            if (typeBarOn && et != null) {
+                et.requestFocus()
+                imm.showSoftInput(et, 0)
+            } else {
+                imm.hideSoftInputFromWindow(overlay.windowToken, 0)
+            }
+        })
         buttons.add(toggle)
         buttons.add(sideButton("Restart") { mgr.restart(s) })
         buttons.add(sideButton(if (land) "Portrait" else "Landscape") {
@@ -1332,16 +1309,7 @@ class MainActivity : Activity() {
         buttons.add(sideButton("-") { zoomBy(1f / 1.5f) })
         buttons.add(sideButton("+") { zoomBy(1.5f) })
         buttons.add(sideButton("1x") { zoomReset() })
-        buttons.add(sideButton("Paste") {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            if (txt.isEmpty()) {
-                toast("Clipboard is empty")
-            } else {
-                PasteBridge.send(this, s.userId, txt)
-                toast("Pasted to Device ${index + 1}")
-            }
-        })
+        buttons.add(sideButton("Paste") { pasteToDevice(s) })
         buttons.add(sideButton("Hide") {
             panelHidden = true
             panelRef?.visibility = View.GONE
@@ -1418,6 +1386,12 @@ class MainActivity : Activity() {
             panel.visibility = View.GONE
             fab.visibility = View.VISIBLE
         }
+
+        val typeBar = typingPanel(s, false)
+        typeBar.setBackgroundColor(0xF01F1A2B.toInt())
+        typeBar.visibility = if (typeBarOn) View.VISIBLE else View.GONE
+        typeBarRef = typeBar
+        area.addView(typeBar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
 
         if (land) {
             root.addView(area, LinearLayout.LayoutParams(0, MATCH, 1f))
