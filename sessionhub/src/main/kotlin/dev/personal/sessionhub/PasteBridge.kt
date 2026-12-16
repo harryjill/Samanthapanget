@@ -7,46 +7,115 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import top.niunaijun.blackbox.app.BActivityThread
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Paste papasok SA LOOB ng device (hindi sa keyboard).
+ * Teksto at key papasok SA LOOB ng device (hindi sa adb).
  *
  * Ang mga clone ay tumatakbo sa mga ":pN" process ng sarili nating app, kaya ang code natin ay nasa
- * loob din ng process ng laro. Ang host ay nagpapadala ng broadcast (userId + teksto); ang receiver sa
- * clone process ng device na iyon ang naghahanap ng text field na naka-focus sa app at nagpapasok ng teksto
- * (EditText: diretso; iba pang editor: sa pamamagitan ng InputConnection ng view).
+ * loob din ng process ng laro. Host -> clone: broadcast (userId, op, seq, text/keyCode).
+ * Clone -> host: broadcast na ACK (seq, ok, reachable, info) para malaman ng host kung tumalab.
+ * Kapag walang ACK o hindi tumalab, ang DeviceTyper ang gagamit ng adb bilang fallback.
  *
- * HINDI pa nasusubukan sa phone. Tingnan ang log "paste:" sa Diagnostics.
+ * HINDI pa nasusubukan sa phone. Tingnan ang mga log na "paste:" at "type:" sa Diagnostics.
+ * Hindi nilo-log ang laman ng tinype, haba lang.
  */
 object PasteBridge {
     const val ACTION = "dev.personal.sessionhub.PASTE"
-    private var registered = false
+    const val ACTION_ACK = "dev.personal.sessionhub.PASTE_ACK"
+    const val OP_TEXT = "text"
+    const val OP_KEY = "key"
 
-    /** Host (main process): ipadala ang teksto sa device na may ganitong userId. */
-    fun send(ctx: Context, userId: Int, text: String) {
-        val i = Intent(ACTION)
-        i.setPackage(ctx.packageName)
-        i.putExtra("userId", userId)
-        i.putExtra("text", if (text.length > 20000) text.substring(0, 20000) else text)
-        ctx.sendBroadcast(i)
-        Log.i("SessionHub", "paste: sent ${text.length} chars to device ${userId + 1}")
+    class Ack(val ok: Boolean, val reachable: Boolean, val info: String)
+
+    private class Res(val ok: Boolean, val reachable: Boolean, val info: String)
+
+    private var cloneRegistered = false
+    private var hostRegistered = false
+    private val seqGen = AtomicLong(1L)
+    private val waiting = ConcurrentHashMap<Long, CountDownLatch>()
+    private val results = ConcurrentHashMap<Long, Ack>()
+
+    private fun processName(): String = try {
+        Application.getProcessName() ?: ""
+    } catch (t: Throwable) {
+        ""
     }
 
-    /** Clone process (:pN): tawagin sa SessionHubApp.onCreate. Sa ibang process ay walang ginagawa. */
-    fun registerInClone(app: Application) {
-        if (registered) return
-        val proc = try {
-            Application.getProcessName() ?: ""
-        } catch (t: Throwable) {
-            ""
+    // ---------- host (main process) ----------
+
+    /** Main process lang: tumatanggap ng ACK mula sa mga clone process. */
+    fun registerInHost(app: Application) {
+        if (hostRegistered) return
+        if (processName() != app.packageName) return
+        hostRegistered = true
+        val r = object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                val seq = i.getLongExtra("seq", -1L)
+                if (seq < 0L) return
+                results[seq] = Ack(
+                    i.getBooleanExtra("ok", false),
+                    i.getBooleanExtra("reachable", false),
+                    i.getStringExtra("info") ?: ""
+                )
+                waiting[seq]?.countDown()
+            }
         }
+        try {
+            app.registerReceiver(r, IntentFilter(ACTION_ACK), Context.RECEIVER_NOT_EXPORTED)
+            Log.i("SessionHub", "paste: ack receiver ready in ${processName()}")
+        } catch (t: Throwable) {
+            hostRegistered = false
+            Log.w("SessionHub", "paste: ack register failed: $t")
+        }
+    }
+
+    /**
+     * Blocking: tawagin sa background thread. Ipinapadala ang op sa device na may userId at hinihintay
+     * ang ACK. Null = walang sumagot sa loob ng timeoutMs (hindi nakarating o hindi nagrehistro ang clone).
+     */
+    fun request(ctx: Context, userId: Int, op: String, text: String, keyCode: Int, times: Int, timeoutMs: Long): Ack? {
+        val seq = seqGen.getAndIncrement()
+        val latch = CountDownLatch(1)
+        waiting[seq] = latch
+        try {
+            val i = Intent(ACTION)
+            i.setPackage(ctx.packageName)
+            i.putExtra("userId", userId)
+            i.putExtra("op", op)
+            i.putExtra("seq", seq)
+            i.putExtra("text", if (text.length > 20000) text.substring(0, 20000) else text)
+            i.putExtra("keyCode", keyCode)
+            i.putExtra("times", times)
+            ctx.sendBroadcast(i)
+            if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
+            return results[seq]
+        } catch (t: Throwable) {
+            Log.w("SessionHub", "paste: request failed: $t")
+            return null
+        } finally {
+            waiting.remove(seq)
+            results.remove(seq)
+        }
+    }
+
+    // ---------- clone process (:pN) ----------
+
+    /** Tawagin sa SessionHubApp.onCreate. Sa ibang process ay walang ginagawa. */
+    fun registerInClone(app: Application) {
+        if (cloneRegistered) return
+        val proc = processName()
         if (!Regex(":p\\d+$").containsMatchIn(proc)) return
-        registered = true
+        cloneRegistered = true
         val r = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
                 val want = i.getIntExtra("userId", -1)
@@ -56,24 +125,41 @@ object PasteBridge {
                     -2
                 }
                 if (want != me) return
-                val text = i.getStringExtra("text") ?: return
-                val result = try {
-                    paste(text)
+                val seq = i.getLongExtra("seq", -1L)
+                val op = i.getStringExtra("op") ?: OP_TEXT
+                val res = try {
+                    if (op == OP_KEY) {
+                        pressKey(i.getIntExtra("keyCode", -1), i.getIntExtra("times", 1).coerceIn(1, 100))
+                    } else {
+                        paste(i.getStringExtra("text") ?: "")
+                    }
                 } catch (t: Throwable) {
-                    "error: $t"
+                    Res(false, true, "error: $t")
                 }
-                Log.i("SessionHub", "paste: user $me process=$proc -> $result")
+                Log.i("SessionHub", "paste: user $me process=$proc op=$op -> ${if (res.ok) "ok" else "FAIL"} ${res.info}")
+                if (seq >= 0L) {
+                    try {
+                        val a = Intent(ACTION_ACK)
+                        a.setPackage(app.packageName)
+                        a.putExtra("seq", seq)
+                        a.putExtra("ok", res.ok)
+                        a.putExtra("reachable", res.reachable)
+                        a.putExtra("info", res.info.take(200))
+                        app.sendBroadcast(a)
+                    } catch (t: Throwable) {
+                        Log.w("SessionHub", "paste: ack send failed in $proc: $t")
+                    }
+                }
             }
         }
         try {
             app.registerReceiver(r, IntentFilter(ACTION), Context.RECEIVER_NOT_EXPORTED)
             Log.i("SessionHub", "paste: receiver ready in $proc")
         } catch (t: Throwable) {
+            cloneRegistered = false
             Log.w("SessionHub", "paste: register failed in $proc: $t")
         }
     }
-
-    // ---------- loob ng clone process ----------
 
     /** Ang activity ng app na nakikita ngayon (hindi paused) sa process na ito. */
     private fun topActivity(): Activity? {
@@ -123,19 +209,40 @@ object PasteBridge {
         return null
     }
 
-    private fun paste(text: String): String {
-        val act = topActivity() ?: return "no active activity in this process"
-        val v = findEditor(act) ?: return "no focused text field in ${act.javaClass.simpleName}"
+    private fun paste(text: String): Res {
+        val act = topActivity() ?: return Res(false, false, "no active activity in this process")
+        val v = findEditor(act) ?: return Res(false, true, "no focused text field in ${act.javaClass.simpleName}")
         if (v is EditText) {
             val ed = v.text
             val a = v.selectionStart.coerceAtLeast(0)
             val b = v.selectionEnd.coerceAtLeast(0)
             ed.replace(minOf(a, b), maxOf(a, b), text)
-            return "ok EditText in ${act.javaClass.simpleName}"
+            return Res(true, true, "EditText in ${act.javaClass.simpleName} (${text.length} chars)")
         }
         val ic = v.onCreateInputConnection(EditorInfo())
-            ?: return "view ${v.javaClass.simpleName} has no InputConnection"
+            ?: return Res(false, true, "view ${v.javaClass.simpleName} has no InputConnection")
         val ok = ic.commitText(text, 1)
-        return "commitText=$ok via ${v.javaClass.simpleName} in ${act.javaClass.simpleName}"
+        return Res(ok, true, "commitText=$ok via ${v.javaClass.simpleName} in ${act.javaClass.simpleName} (${text.length} chars)")
+    }
+
+    private fun pressKey(code: Int, times: Int): Res {
+        if (code < 0) return Res(false, true, "bad key code")
+        val act = topActivity() ?: return Res(false, false, "no active activity in this process")
+        val v = findEditor(act) ?: return Res(false, true, "no focused text field in ${act.javaClass.simpleName}")
+        val ic = if (v is EditText) null else v.onCreateInputConnection(EditorInfo())
+        if (v !is EditText && ic == null) {
+            return Res(false, true, "view ${v.javaClass.simpleName} has no InputConnection")
+        }
+        var okAll = true
+        for (n in 0 until times) {
+            val down = KeyEvent(KeyEvent.ACTION_DOWN, code)
+            val up = KeyEvent(KeyEvent.ACTION_UP, code)
+            if (ic != null) {
+                okAll = ic.sendKeyEvent(down) && ic.sendKeyEvent(up) && okAll
+            } else {
+                okAll = v.dispatchKeyEvent(down) && v.dispatchKeyEvent(up) && okAll
+            }
+        }
+        return Res(okAll, true, "key $code x$times via ${v.javaClass.simpleName} handled=$okAll")
     }
 }
