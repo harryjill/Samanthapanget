@@ -2,6 +2,7 @@ package dev.personal.sessionhub
 
 import android.app.Activity
 import android.os.Bundle
+import android.util.Log
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -15,6 +16,9 @@ class HomeActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         session = SessionHubApp.manager.sessions.getOrNull(intent.getIntExtra("index", 0))
+        val dm = resources.displayMetrics
+        val cf = resources.configuration
+        Log.i("SessionHub", "display probe: device ${(session?.index ?: 0) + 1} ${dm.widthPixels}x${dm.heightPixels} px, dpi ${dm.densityDpi}, ${cf.screenWidthDp}x${cf.screenHeightDp} dp")
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setBackgroundColor(Ui.BG)
