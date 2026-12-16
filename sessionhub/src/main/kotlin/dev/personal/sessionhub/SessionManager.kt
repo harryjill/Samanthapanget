@@ -612,6 +612,18 @@ class SessionManager(private val app: Context) {
             }
             val plane = img.planes[0]
             val stridePx = plane.rowStride / plane.pixelStride
+            if (stridePx == frame.width && img.height == frame.height) {
+                val direct = plane.buffer
+                direct.rewind()
+                if (direct.remaining() >= frame.byteCount) {
+                    frame.copyPixelsFromBuffer(direct)
+                    s.framesSeen++
+                    frames.incrementAndGet()
+                    s.tileView?.postInvalidate()
+                    s.fullView?.postInvalidate()
+                    return
+                }
+            }
             var scratch = s.scratch
             if (scratch == null || scratch.width != stridePx || scratch.height != img.height) {
                 scratch = Bitmap.createBitmap(stridePx, img.height, Bitmap.Config.ARGB_8888)
