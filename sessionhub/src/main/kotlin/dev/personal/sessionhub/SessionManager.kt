@@ -35,9 +35,11 @@ class Preset(val label: String, val w: Int, val h: Int, val dpi: Int)
 
 object Presets {
     val ALL = listOf(
-        Preset("Low", 360, 640, 213),
-        Preset("Medium", 540, 960, 280),
-        Preset("High", 720, 1280, 320)
+        // Lahat ay 360x800 dp (px * 160 / dpi). Ang dating Low (360x640 @213) ay 270x480 dp lang,
+        // mas makitid kaysa sa pinakamaliit na phone, kaya hiwa ang layout ng mga app.
+        Preset("Low", 360, 800, 160),
+        Preset("Medium", 540, 1200, 240),
+        Preset("High", 720, 1600, 320)
     )
 
     fun byName(name: String?): Preset = ALL.firstOrNull { it.label == name } ?: ALL[0]
@@ -530,7 +532,7 @@ class SessionManager(private val app: Context) {
         s.display = vd
         s.displayId = vd.display.displayId
         s.frame = bmp
-        Log.i("SessionHub", "session ${s.index + 1}: display id ${s.displayId} (${pw}x${ph})")
+        Log.i("SessionHub", "session ${s.index + 1}: display id ${s.displayId} (${pw}x${ph} px, dpi ${p.dpi} = ${pw * 160 / p.dpi}x${ph * 160 / p.dpi} dp)")
     }
 
     /**
@@ -605,6 +607,9 @@ class SessionManager(private val app: Context) {
             s.lastFrameAt = now
 
             val frame = s.frame ?: return
+            if (s.framesSeen == 0) {
+                Log.i("SessionHub", "session ${s.index + 1}: first frame image ${img.width}x${img.height}, bitmap ${frame.width}x${frame.height}")
+            }
             val plane = img.planes[0]
             val stridePx = plane.rowStride / plane.pixelStride
             var scratch = s.scratch
