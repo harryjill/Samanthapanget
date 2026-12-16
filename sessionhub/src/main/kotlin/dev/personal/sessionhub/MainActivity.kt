@@ -1434,7 +1434,12 @@ class MainActivity : Activity() {
                             null
                         }
                         if (ime != null) {
-                            val it2 = ime.lines().map { it.trim() }.filter { it.isNotEmpty() }.take(8).joinToString(" | ")
+                            val raw = ime.lines().map { it.trim() }.filter { it.isNotEmpty() }.joinToString(" | ")
+                            val parts = ArrayList<String>()
+                            for (k in listOf("mInputShown=\\S+", "mShowRequested=\\S+", "mCurTokenDisplayId=\\S+", "mCurId=\\S+", "softInputMode=\\S+", "pid=\\d+", "displayId=\\S+")) {
+                                Regex(k).find(raw)?.let { m -> parts.add(m.value) }
+                            }
+                            val it2 = parts.joinToString(" ")
                             if (it2 != probeImeLast) {
                                 probeImeLast = it2
                                 android.util.Log.i("SessionHub", "ime probe: " + it2.take(700))
